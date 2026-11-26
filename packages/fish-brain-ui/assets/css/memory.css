@@ -165,7 +165,7 @@
   border:1px solid var(--m-line-2);border-radius:10px;
   box-shadow:0 24px 60px -18px rgba(0,0,0,.8);
 }
-.mem-space-pop{top:112px;left:230px;width:300px;padding:12px}
+.mem-space-pop{top:112px;left:12px;width:300px;padding:12px}
 .mem-drawer{top:44px;right:0;bottom:0;width:min(420px,92vw);border-radius:0;border-top:0;border-bottom:0;border-right:0;padding:22px;overflow:auto}
 .mem-pop-h{font-size:11.5px;font-weight:500;letter-spacing:.04em;color:var(--m-muted-2);padding:4px 4px 9px}
 .mem-pop-item{display:flex;align-items:center;gap:9px;width:100%;height:32px;padding:0 8px;border-radius:5px;font-size:12.5px;color:var(--m-ink);text-align:left}

@@ -15,7 +15,7 @@
   <div class="app-tabs" role="tablist" aria-label="鱼的脑视图">
     <button class="app-tab is-on" data-view="brain" type="button" role="tab" aria-selected="true">鱼的脑</button>
     <button class="app-tab" data-view="memory" type="button" role="tab" aria-selected="false">记忆</button>
-    <span class="app-ro">只读 · 内置本地记忆</span>
+    <span class="app-ro">只读投影</span>
   </div>
   <div class="app-main">
     <!-- 视图一：原全脑事件星图（界面保留，ID 与 app.js 绑定不变） -->
@@ -70,10 +70,10 @@
             </div>
           </div>
           <div class="mem-filters" id="memFilters">
+            <button class="mem-space" id="memSpace" type="button" aria-haspopup="true" aria-expanded="false">当前空间：只读投影 · 切换 ▾</button>
             <div class="mem-search-wrap">
-              <input class="mem-search" id="memSearch" type="search" placeholder="搜索记忆标题 / 摘要" aria-label="搜索记忆">
+              <input class="mem-search" id="memSearch" type="search" placeholder="搜索当前空间记忆…" aria-label="搜索当前空间记忆">
             </div>
-            <button class="mem-space" id="memSpace" type="button" aria-haspopup="true" aria-expanded="false">当前空间：内置本地记忆 · 切换 ▾</button>
             <label class="mem-sel">人物<select id="memPerson" disabled><option value="">未接入</option></select></label>
             <label class="mem-sel">主题<select id="memTopic" disabled><option value="">未接入</option></select></label>
             <label class="mem-sel">时间<select id="memTime"><option value="all">全部时间</option></select></label>
@@ -86,7 +86,7 @@
           <aside class="mem-detail" id="memDetail" aria-live="polite"></aside>
         </main>
         <footer class="mem-foot">
-          <span class="mem-foot-text" id="memFootText">存储：内置本地（只读）　｜　记忆插件：内置实现（只读）</span>
+          <span class="mem-foot-text" id="memFootText">来源：只读投影（events-projection · 脱敏摘要）　｜　自主记忆核心：未接入</span>
           <button class="mem-loc" id="memLoc" type="button">查看位置</button>
         </footer>
         <div class="mem-space-pop" id="memSpacePop" hidden></div>

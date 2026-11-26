@@ -147,8 +147,8 @@
 
   function renderFooter() {
     var b = S.binding
-    var text = '存储：内置本地记忆（只读）　｜　记忆插件：内置实现（只读）'
-    if (b && (b.profile || b.port)) text = '存储：内置本地记忆 · ' + (b.profile || '') + (b.port ? ' @' + b.port : '') + '（只读）　｜　记忆插件：内置实现（只读）'
+    var text = '来源：只读投影（events-projection · 脱敏摘要）　｜　自主记忆核心：未接入'
+    if (b && (b.profile || b.port)) text = '来源：只读投影 · ' + (b.profile || '') + (b.port ? ' @' + b.port : '') + '（脱敏摘要）　｜　自主记忆核心：未接入'
     $('memFootText').textContent = text
   }
 
@@ -313,7 +313,7 @@
     pop.appendChild(el('div', 'mem-pop-h', '选择空间（只读展示）'))
     var cur = el('div', 'mem-pop-item is-on')
     cur.appendChild(el('i', ''))
-    var cs = el('span', '', '内置本地记忆（当前）')
+    var cs = el('span', '', '只读投影（当前视图）')
     cur.appendChild(cs)
     cur.appendChild(el('span', 'mem-pop-badge', '当前'))
     pop.appendChild(cur)
@@ -343,7 +343,7 @@
 
     var s0 = el('div', 'dw-sec')
     s0.appendChild(el('h4', '', '当前空间'))
-    s0.appendChild(el('div', 'dw-space', '内置本地记忆（只读展示）'))
+    s0.appendChild(el('div', 'dw-space', '只读投影 · 当前视图（无空间隔离契约）'))
     dw.appendChild(s0)
 
     var b = S.binding || {}
@@ -351,14 +351,14 @@
     s1.appendChild(el('h4', '', '绑定与目录（可核实信息）'))
     s1.appendChild(dwkv('宿主', b.profile || '未核实'))
     s1.appendChild(dwkv('端口', b.port != null ? String(b.port) : '未核实'))
-    s1.appendChild(dwkv('数据目录', './内置本地记忆（相对展示，未返回绝对路径）'))
+    s1.appendChild(dwkv('数据目录', '只读投影未返回目录路径（不虚构）'))
     s1.appendChild(dwkv('写入', '关闭（readOnly / writebackMode=off）'))
     dw.appendChild(s1)
 
     var s2 = el('div', 'dw-sec')
     s2.appendChild(el('h4', '', '记忆插件'))
-    s2.appendChild(plugin('内置本地记忆', true, '当前'))
-    s2.appendChild(plugin('候选外部记忆后端', false, '候选 · 未接入'))
+    s2.appendChild(plugin('只读记忆投影（events-projection）', true, '当前'))
+    s2.appendChild(plugin('自主记忆核心 / 外部后端', false, '候选 · 未接入'))
     s2.appendChild(el('div', 'dw-note', '候选后端在当前只读契约下不可切换；本页不执行安装、切换或写入。'))
     dw.appendChild(s2)
 
@@ -434,7 +434,7 @@
     try { window.parent && window.parent.postMessage({ type: 'fish-brain:navigate', view: 'chat' }, '*') } catch (_) {}
   })
   $('memManage').addEventListener('click', openDrawer)
-  $('memLoc').addEventListener('click', function () { toast('数据目录：./内置本地记忆（相对展示，未返回真实绝对路径）') })
+  $('memLoc').addEventListener('click', function () { toast('只读投影未返回数据目录路径；来源为 events-projection 的脱敏摘要，不代表已启用自主记忆核心。') })
   var spacePop = $('memSpacePop')
   $('memSpace').addEventListener('click', function (e) {
     e.stopPropagation()
