@@ -239,11 +239,14 @@ export async function openProvider({ dataRoot, sqliteModule } = {}) {
     return spaceDb
   }
 
-  async function createSpace(refInput) {
+  async function createSpace(refInput, options = {}) {
     const ref = normalizeSpaceRef(refInput)
     const existing = registry.spaces.find((space) => space.spaceKey === ref.spaceKey)
     if (existing) return existing
-    const meta = { ...ref, spaceId: `sp-${ref.spaceKey}`, backendId: 'builtin-sqlite', createdAt: new Date().toISOString() }
+    // Ownership is recorded at creation and persisted with the space, so a
+    // reopen resolves the same owner without any external grant list.
+    const ownerId = String(options.ownerId || 'owner')
+    const meta = { ...ref, spaceId: `sp-${ref.spaceKey}`, backendId: 'builtin-sqlite', ownerId, createdAt: new Date().toISOString() }
     registry.spaces.push(meta)
     await writeRegistry(root, registry)
     return meta

@@ -10,13 +10,20 @@ export async function createMemoryService(provider) {
   if (!provider) fail(ERROR_CODES.INVALID_ARGUMENT, 'provider required')
 
   function assertBound(caller, spaceId) {
-    // caller.allowedSpaces is resolved from a trusted host context, never from
-    // request body / URL / headers. Management callers may hold explicit grants.
-    if (!caller || !Array.isArray(caller.allowedSpaces) || !caller.allowedSpaces.includes(spaceId)) {
-      fail(ERROR_CODES.SPACE_UNBOUND, 'caller has no trusted grant for this space', { spaceId })
+    // caller.allowedSpaces comes from a trusted host context, never from
+    // request body / URL / headers. Two ways to be bound:
+    //  1. the space belongs to this caller (ownerId recorded at creation), or
+    //  2. the caller holds an explicit grant for this exact spaceId.
+    if (!caller || caller.trusted !== true) {
+      fail(ERROR_CODES.SPACE_UNBOUND, 'caller has no trusted host context', { spaceId })
     }
     const space = provider.getSpace(spaceId)
     if (!space) fail(ERROR_CODES.SPACE_NOT_FOUND, 'space not found', { spaceId })
+    const owned = space.ownerId !== undefined && space.ownerId === caller.ownerId
+    const granted = Array.isArray(caller.allowedSpaces) && caller.allowedSpaces.includes(spaceId)
+    if (!owned && !granted) {
+      fail(ERROR_CODES.SPACE_UNBOUND, 'caller has no trusted grant for this space', { spaceId })
+    }
     return space
   }
 
@@ -119,9 +126,19 @@ export async function createMemoryService(provider) {
   }
 
   return Object.freeze({
-    listSpaces: () => provider.listSpaces(),
+    listSpaces: (caller) => {
+      const all = provider.listSpaces()
+      if (!caller || caller.trusted !== true) return []
+      return all.filter((space) => space.ownerId === caller.ownerId
+        || (Array.isArray(caller.allowedSpaces) && caller.allowedSpaces.includes(space.spaceId)))
+    },
     getSpace: (spaceId) => provider.getSpace(spaceId),
-    createSpace: (ref) => provider.createSpace(ref),
+    createSpace: (caller, ref) => {
+      if (!caller || caller.trusted !== true || caller.canManageSpaces !== true) {
+        fail(ERROR_CODES.SPACE_UNBOUND, 'space creation requires a trusted management identity')
+      }
+      return provider.createSpace(ref, { ownerId: caller.ownerId })
+    },
     saveMemory, correctMemory, listMemories, getMemory, getHistory, getSource
   })
 }

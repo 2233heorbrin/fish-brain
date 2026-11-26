@@ -1,235 +1,209 @@
-// Real-adapter integration test for the built-in local memory core.
-// Uses the candidate package's actual applyMemoryApi -> service -> provider ->
-// SQLite chain. The host boundary is simulated only at ctx (connection.fetch.register
-// + effect), mirroring the exact interface lib/index.js uses. No HTTP mock with a
-// hard-coded admin: trust is resolved solely by config.resolveTrustedCaller over
-// a simulated host-injected header, so forged body/URL identity cannot escalate.
-import { test } from 'node:test'
+// Memory adapter tests: exercise the REAL candidate package chain
+// adapter.applyMemoryApi -> service -> provider -> node:sqlite.
+//
+// Trust model under test (matches the host's native gate):
+//  - Default caller = host-admitted owner (the exact Fetch route is only reached
+//    after dsh-client-connection enforced Host fence + signed credential +
+//    principal.kind === 'owner'), so plugins need no JS config to work.
+//  - An explicit config.resolveTrustedCaller MAY narrow authority; when it
+//    reports untrusted, every data route refuses.
+//  - Space ownership is recorded at creation; another owner cannot read/write it.
+import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { applyMemoryApi } from '../lib/memory/adapter.js'
 
 const BASE = '/api/fish-brain/memory'
 
-function makeHost() {
+// Minimal host context: only what the adapter contract uses.
+function makeHost(options = {}) {
   const routes = new Map()
-  const cleanups = []
+  const effectDisposers = []
   const ctx = {
-    connection: {
-      fetch: {
-        register(spec) {
-          routes.set(spec.path, spec)
-          return () => routes.delete(spec.path) // unregister cleanup
-        }
-      }
-    },
-    effect(fn) {
-      const cleanup = fn()
-      if (typeof cleanup === 'function') cleanups.push(cleanup)
-      return cleanup
+    connection: { fetch: { register: (route) => { routes.set(route.path, route); return () => routes.delete(route.path) } } },
+    effect: (fn) => {
+      const disposer = typeof fn === 'function' ? fn() : undefined
+      effectDisposers.push(() => { if (typeof disposer === 'function') disposer() })
+      return () => {}
     }
   }
-  const dispose = () => { for (const c of cleanups.splice(0)) { try { c() } catch {} } }
-  return { ctx, routes, dispose }
+  const api = applyMemoryApi(ctx, options.config || {})
+  return {
+    api,
+    routes,
+    call: async (path, { method = 'GET', body, query = {} } = {}) => {
+      const registered = routes.get(BASE + path)
+      if (!registered) throw new Error(`route not registered: ${BASE}${path}`)
+      const url = new URL(`http://127.0.0.1${BASE}${path}`)
+      for (const [k, v] of Object.entries(query)) url.searchParams.set(k, String(v))
+      const request = new Request(url, {
+        method,
+        headers: body === undefined ? {} : { 'content-type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body)
+      })
+      const response = await registered.fetch(request)
+      const text = await response.text()
+      let json = null
+      try { json = text ? JSON.parse(text) : null } catch { json = null }
+      return { status: response.status, json }
+    },
+    dispose: async () => { for (const run of effectDisposers) await run() }
+  }
 }
 
-// Host-injected trusted caller: the ONLY identity source. Reads a host header,
-// never the request body, URL query or browser-supplied fields.
-function hostResolve(request) {
-  const raw = request.headers.get('x-test-trusted-caller')
-  if (!raw) return { trusted: false, allowedSpaces: [], role: 'untrusted' }
-  try {
-    const parsed = JSON.parse(raw)
-    if (parsed && Array.isArray(parsed.allowedSpaces)) return parsed
-  } catch {}
-  return { trusted: false, allowedSpaces: [], role: 'untrusted' }
+// A poisoned sqlite module: touching it at all must fail the test.
+function poisonedSqlite() {
+  return {
+    DatabaseSync: new Proxy({}, { get() { throw new Error('sqlite must not be opened') }, construct() { throw new Error('sqlite must not be opened') } })
+  }
 }
 
-function callerHeader(caller) {
-  return { 'x-test-trusted-caller': JSON.stringify(caller) }
-}
-
-async function call(routes, path, { method = 'GET', headers = {}, body } = {}) {
-  const qIndex = path.indexOf('?')
-  const routePath = qIndex === -1 ? path : path.slice(0, qIndex)
-  const spec = routes.get(routePath)
-  assert.ok(spec, `route not registered: ${routePath}`)
-  const url = `http://memory.test${path}`
-  const req = new Request(url, {
-    method,
-    headers: { ...headers, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
-    body: body !== undefined ? JSON.stringify(body) : undefined
-  })
-  const res = await spec.fetch(req)
-  const text = await res.text()
-  let json = null
-  try { json = text ? JSON.parse(text) : null } catch { json = text }
-  return { status: res.status, json }
-}
-
-async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), 'mem-adapter-'))
-  const host = makeHost()
-  const config = { enabled: true, dataRoot: root, resolveTrustedCaller: hostResolve }
-  const api = applyMemoryApi(host.ctx, config)
-  const admin = { trusted: true, role: 'admin', allowedSpaces: [] }
-  const created = await call(host.routes, `${BASE}/spaces/create`, {
-    method: 'POST',
-    headers: callerHeader(admin),
-    body: { ref: { category: 'project', projectKey: 'proj-A', externalSpaceId: 'space-A', displayName: '项目 A' } }
-  })
-  assert.equal(created.status, 200)
-  assert.equal(created.json.ok, true)
-  const spaceA = created.json.space.spaceId
-  const spaceBRef = { ref: { category: 'project', projectKey: 'proj-B', externalSpaceId: 'space-B', displayName: '项目 B' } }
-  const createdB = await call(host.routes, `${BASE}/spaces/create`, {
-    method: 'POST', headers: callerHeader(admin), body: spaceBRef
-  })
-  assert.equal(createdB.json.ok, true)
-  const spaceB = createdB.json.space.spaceId
-  return { root, host, api, spaceA, spaceB, admin }
-}
-
-const SRC = (text, extra = {}) => ({ text, kind: 'user_stated', sourceNamespace: 'test', ...extra })
-
-test('default-off: capabilities disabled, data routes refuse, provider never opens sqlite', async () => {
-  const host = makeHost()
-  // A sqliteModule whose every access throws: enabled=false must never touch it.
-  const poison = new Proxy({}, { get() { throw new Error('sqlite touched while disabled') } })
-  const api = applyMemoryApi(host.ctx, { enabled: false, dataRoot: join(tmpdir(), 'never-used'), sqliteModule: poison })
-  assert.equal(api.enabled, false)
-  const cap = await call(host.routes, `${BASE}/capabilities`)
-  assert.equal(cap.json.enabled, false)
-  assert.equal(cap.json.code, 'CAPABILITY_DISABLED')
-  const list = await call(host.routes, `${BASE}/list`, { headers: callerHeader({ trusted: true, role: 'admin', allowedSpaces: ['sp-x'] }) })
-  assert.equal(list.json.ok, false)
+test('disabled feature serves disabled capabilities and never opens SQLite', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mem-adapter-off-'))
+  const host = makeHost({ config: { enabled: false, dataRoot: dir, sqliteModule: poisonedSqlite() } })
+  const caps = await host.call('/capabilities')
+  assert.equal(caps.status, 200)
+  assert.equal(caps.json.enabled, false)
+  const list = await host.call('/list', { query: { spaceId: 'sp-whatever' } })
+  assert.equal(list.status, 400)
   assert.equal(list.json.code, 'CAPABILITY_DISABLED')
-  assert.equal(host.routes.size, 9) // capabilities + 8 data routes registered synchronously
-  host.dispose()
-  assert.equal(host.routes.size, 0)
+  assert.equal(host.routes.size, 9, 'all nine routes register synchronously')
+  await host.dispose()
+  assert.equal(host.routes.size, 0, 'dispose unregisters every route')
 })
 
-test('unauthenticated and forged identity cannot read or write', async () => {
-  const f = await fixture()
-  try {
-    const anonList = await call(f.host.routes, `${BASE}/list`)
-    assert.equal(anonList.json.code, 'SPACE_UNBOUND')
-    // Forge role/trusted/allowedSpaces/sessionId in body; header still absent.
-    const forged = await call(f.host.routes, `${BASE}/save`, {
-      method: 'POST',
-      body: { spaceId: f.spaceA, role: 'admin', trusted: true, allowedSpaces: [f.spaceA], sessionId: 'owner', userId: '2132', title: '伪造', source: SRC('伪造来源') }
-    })
-    assert.equal(forged.json.code, 'SPACE_UNBOUND')
-    const forgedSpaces = await call(f.host.routes, `${BASE}/spaces`)
-    assert.equal(forgedSpaces.json.code, 'SPACE_UNBOUND')
-    const forgedCreate = await call(f.host.routes, `${BASE}/spaces/create`, {
-      method: 'POST', body: { role: 'admin', trusted: true, ref: { category: 'project', projectKey: 'evil' } }
-    })
-    assert.equal(forgedCreate.json.code, 'SPACE_UNBOUND')
-  } finally { f.host.dispose(); await rm(f.root, { recursive: true, force: true }) }
-})
-
-test('trusted admin creates space; trusted user sees only granted space', async () => {
-  const f = await fixture()
-  try {
-    const userA = { trusted: true, role: 'user', allowedSpaces: [f.spaceA] }
-    const spaces = await call(f.host.routes, `${BASE}/spaces`, { headers: callerHeader(userA) })
-    assert.equal(spaces.json.ok, true)
-    assert.deepEqual(spaces.json.spaces.map((s) => s.spaceId), [f.spaceA])
-    const badCreate = await call(f.host.routes, `${BASE}/spaces/create`, {
-      method: 'POST', headers: callerHeader(userA), body: { ref: { category: 'project', projectKey: 'no-perm' } }
-    })
-    assert.equal(badCreate.json.code, 'SPACE_UNBOUND') // create needs admin role
-    const listA = await call(f.host.routes, `${BASE}/list?spaceId=${f.spaceA}`, { headers: callerHeader(userA) })
-    assert.equal(listA.json.ok, true)
-  } finally { f.host.dispose(); await rm(f.root, { recursive: true, force: true }) }
-})
-
-test('caller A is refused on space B for every data route', async () => {
-  const f = await fixture()
-  try {
-    const userA = { trusted: true, role: 'user', allowedSpaces: [f.spaceA] }
-    const saved = await call(f.host.routes, `${BASE}/save`, {
-      method: 'POST', headers: callerHeader(userA),
-      body: { spaceId: f.spaceA, title: 'A 的记忆', contentType: 'text/plain', sourceKind: 'user_stated', source: SRC('A 来源正文') }
-    })
-    assert.equal(saved.json.status, 'created')
-    const mid = saved.json.memory.memoryId
-    const sid = saved.json.memory.sourceId
-    const attempts = [
-      ['GET', `${BASE}/list?spaceId=${f.spaceB}`],
-      ['GET', `${BASE}/list?spaceId=${f.spaceB}&query=${encodeURIComponent('A 的记忆')}`], // search stays space-scoped
-      ['GET', `${BASE}/detail?spaceId=${f.spaceB}&memoryId=${mid}`],
-      ['GET', `${BASE}/history?spaceId=${f.spaceB}&memoryId=${mid}`],
-      ['GET', `${BASE}/source?spaceId=${f.spaceB}&sourceId=${sid}`]
-    ]
-    for (const [method, path] of attempts) {
-      const res = await call(f.host.routes, path, { method, headers: callerHeader(userA) })
-      assert.equal(res.json.code, 'SPACE_UNBOUND', `${path} must refuse`)
-    }
-    for (const path of [`${BASE}/save`, `${BASE}/correct`]) {
-      const res = await call(f.host.routes, path, {
-        method: 'POST', headers: callerHeader(userA),
-        body: { spaceId: f.spaceB, memoryId: mid, expectedRevision: 1, title: '越权', body: '越权', source: SRC('越权来源 B') }
-      })
-      assert.equal(res.json.code, 'SPACE_UNBOUND', `${path} must refuse`)
-    }
-  } finally { f.host.dispose(); await rm(f.root, { recursive: true, force: true }) }
-})
-
-test('concurrent corrections from same revision: one wins, one REVISION_CONFLICT, no loss', async () => {
-  const f = await fixture()
-  try {
-    const userA = { trusted: true, role: 'user', allowedSpaces: [f.spaceA] }
-    const saved = await call(f.host.routes, `${BASE}/save`, {
-      method: 'POST', headers: callerHeader(userA),
-      body: { spaceId: f.spaceA, title: '版本竞争', source: SRC('原始正文') }
-    })
-    const mid = saved.json.memory.memoryId
-    const [r1, r2] = await Promise.all([
-      call(f.host.routes, `${BASE}/correct`, {
-        method: 'POST', headers: callerHeader({ ...userA, callerId: 'c1' }),
-        body: { spaceId: f.spaceA, memoryId: mid, expectedRevision: 1, title: '版本竞争', body: '调用者1修正', reason: 'c1', source: SRC('来源 c1') }
-      }),
-      call(f.host.routes, `${BASE}/correct`, {
-        method: 'POST', headers: callerHeader({ ...userA, callerId: 'c2' }),
-        body: { spaceId: f.spaceA, memoryId: mid, expectedRevision: 1, title: '版本竞争', body: '调用者2修正', reason: 'c2', source: SRC('来源 c2') }
-      })
-    ])
-    const codes = [r1.json.code, r2.json.code].filter(Boolean)
-    assert.deepEqual(codes, ['REVISION_CONFLICT']) // exactly one loser
-    const winner = r1.json.status === 'corrected' ? r1 : r2
-    assert.equal(winner.json.status, 'corrected')
-    assert.equal(winner.json.memory.revision, 2)
-    const hist = await call(f.host.routes, `${BASE}/history?spaceId=${f.spaceA}&memoryId=${mid}`, { headers: callerHeader(userA) })
-    assert.equal(hist.json.history.length, 2) // create + one correction, no lost write
-    assert.deepEqual(hist.json.history.map((h) => h.revision), [1, 2])
-  } finally { f.host.dispose(); await rm(f.root, { recursive: true, force: true }) }
-})
-
-test('lifecycle: dispose unregisters routes and closes provider', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'mem-lifecycle-'))
-  const host = makeHost()
-  const api = applyMemoryApi(host.ctx, { enabled: true, dataRoot: root, resolveTrustedCaller: hostResolve })
-  assert.equal(api.enabled, true)
-  const saved = await call(host.routes, `${BASE}/save`, {
-    method: 'POST', headers: callerHeader({ trusted: true, role: 'admin', allowedSpaces: [] }),
-    body: { spaceId: 'sp-unbound', title: 'x', source: SRC('x') }
+test('default caller is the host-admitted owner; forged body identity is ignored', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mem-adapter-default-'))
+  const host = makeHost({ config: { enabled: true, dataRoot: dir } })
+  // Forged identity in the body must not grant anything beyond the host owner.
+  const created = await host.call('/spaces/create', {
+    method: 'POST',
+    body: { ref: { category: 'project', projectKey: 'p-default', displayName: '默认' }, role: 'admin', trusted: true, allowedSpaces: ['*'], sessionId: 'forged' }
   })
-  assert.equal(saved.json.code, 'SPACE_UNBOUND') // prove provider/service opened and trust enforced
-  assert.ok(host.routes.size > 0)
-  host.dispose()
-  assert.equal(host.routes.size, 0, 'all routes unregistered on dispose')
-  // Re-register a fresh host on the same data root: data root is reusable, proving close did not corrupt.
-  const host2 = makeHost()
-  applyMemoryApi(host2.ctx, { enabled: true, dataRoot: root, resolveTrustedCaller: hostResolve })
-  const created = await call(host2.routes, `${BASE}/spaces/create`, {
-    method: 'POST', headers: callerHeader({ trusted: true, role: 'admin', allowedSpaces: [] }),
-    body: { ref: { category: 'project', projectKey: 'reuse' } }
+  assert.equal(created.status, 200, JSON.stringify(created.json))
+  const spaceId = created.json.space.spaceId
+  assert.equal(created.json.space.ownerId, 'owner', 'ownership recorded from trusted caller, not from body')
+  const list = await host.call('/spaces')
+  assert.equal(list.status, 200)
+  assert.equal(list.json.spaces.length, 1)
+  const saved = await host.call('/save', {
+    method: 'POST',
+    body: { spaceId, title: '默认空间记忆', body: '正文', source: { kind: 'user_stated', text: '正文', externalMessageId: 'm-1' }, participateInAnswers: true }
   })
-  assert.equal(created.json.ok, true)
-  host2.dispose()
-  await rm(root, { recursive: true, force: true })
+  assert.equal(saved.status, 200, JSON.stringify(saved.json))
+  await host.dispose()
+})
+
+test('explicit resolveTrustedCaller can refuse: no trusted context means every data route refuses', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mem-adapter-untrusted-'))
+  const host = makeHost({
+    config: { enabled: true, dataRoot: dir, resolveTrustedCaller: async () => ({ trusted: false, allowedSpaces: [] }) }
+  })
+  const list = await host.call('/list', { query: { spaceId: 'sp-x' } })
+  assert.equal(list.status, 400)
+  assert.equal(list.json.code, 'SPACE_UNBOUND')
+  const create = await host.call('/spaces/create', { method: 'POST', body: { ref: { category: 'project', projectKey: 'p' } } })
+  assert.equal(create.json.code, 'SPACE_UNBOUND')
+  const spaces = await host.call('/spaces')
+  assert.equal(spaces.json.code, 'SPACE_UNBOUND')
+  await host.dispose()
+})
+
+test('space ownership: another owner cannot list, read or write it after reopen', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mem-adapter-owner-'))
+  let me = 'owner-a'
+  const host = makeHost({
+    config: {
+      enabled: true,
+      dataRoot: dir,
+      resolveTrustedCaller: async () => ({ trusted: true, ownerId: me, canManageSpaces: true })
+    }
+  })
+  const created = await host.call('/spaces/create', { method: 'POST', body: { ref: { category: 'project', projectKey: 'p-own', displayName: 'A 的空间' } } })
+  const spaceId = created.json.space.spaceId
+  assert.equal(created.json.space.ownerId, 'owner-a')
+  const saved = await host.call('/save', {
+    method: 'POST',
+    body: { spaceId, title: 'A 的记忆', body: 'A 正文', source: { kind: 'user_stated', text: 'A 正文', externalMessageId: 'a-1' } }
+  })
+  assert.equal(saved.status, 200, JSON.stringify(saved.json))
+
+  // Switch to another owner: everything about A's space must be refused.
+  me = 'owner-b'
+  for (const path of ['/list', '/detail', '/history', '/source']) {
+    const res = await host.call(path, { query: { spaceId, memoryId: 'mem-x', sourceId: 'src-x' } })
+    assert.equal(res.status, 400, `${path} must refuse another owner`)
+    assert.equal(res.json.code, 'SPACE_UNBOUND', `${path} code`)
+  }
+  const write = await host.call('/save', {
+    method: 'POST',
+    body: { spaceId, title: 'B 越权', body: 'x', source: { kind: 'user_stated', text: 'x', externalMessageId: 'b-1' } }
+  })
+  assert.equal(write.json.code, 'SPACE_UNBOUND')
+  const correct = await host.call('/correct', { method: 'POST', body: { spaceId, memoryId: saved.json.memory.memoryId, expectedRevision: 1, body: 'x', source: { kind: 'user_stated', text: 'x2', externalMessageId: 'b-2' } } })
+  assert.equal(correct.json.code, 'SPACE_UNBOUND')
+  const spacesB = await host.call('/spaces')
+  assert.equal(spacesB.json.spaces.length, 0, 'owner B sees none of owner A spaces')
+
+  // Reopen (fresh provider over the same dataRoot): ownership persists.
+  await host.dispose()
+  const reopened = makeHost({
+    config: { enabled: true, dataRoot: dir, resolveTrustedCaller: async () => ({ trusted: true, ownerId: 'owner-a', canManageSpaces: true }) }
+  })
+  const spacesA = await reopened.call('/spaces')
+  assert.equal(spacesA.json.spaces.length, 1, 'ownership survives reopen')
+  assert.equal(spacesA.json.spaces[0].ownerId, 'owner-a')
+  const detailA = await reopened.call('/detail', { query: { spaceId, memoryId: saved.json.memory.memoryId } })
+  assert.equal(detailA.status, 200, JSON.stringify(detailA.json))
+  assert.equal(detailA.json.memory.title, 'A 的记忆')
+  await reopened.dispose()
+})
+
+test('two callers on the same revision: exactly one correction wins, history keeps both', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mem-adapter-concurrent-'))
+  const host = makeHost({ config: { enabled: true, dataRoot: dir } })
+  const created = await host.call('/spaces/create', { method: 'POST', body: { ref: { category: 'project', projectKey: 'p-race' } } })
+  const spaceId = created.json.space.spaceId
+  const saved = await host.call('/save', {
+    method: 'POST',
+    body: { spaceId, title: '竞争', body: '初始', source: { kind: 'user_stated', text: '初始', externalMessageId: 'c-1' } }
+  })
+  const memoryId = saved.json.memory.memoryId
+
+  const attempt = (text, ext) => host.call('/correct', {
+    method: 'POST',
+    body: { spaceId, memoryId, expectedRevision: 1, body: text, source: { kind: 'user_stated', text, externalMessageId: ext } }
+  })
+  const results = await Promise.all([attempt('竞争者甲', 'c-2'), attempt('竞争者乙', 'c-3')])
+  const codes = results.map((r) => (r.json.ok ? 'ok' : r.json.code)).sort()
+  assert.deepEqual(codes, ['REVISION_CONFLICT', 'ok'], `exactly one conflict: ${JSON.stringify(codes)}`)
+  const winner = results.find((r) => r.json.ok)
+  assert.equal(winner.json.memory.revision, 2)
+
+  const history = await host.call('/history', { query: { spaceId, memoryId } })
+  assert.equal(history.json.history.length, 2, 'both revisions retained')
+  assert.deepEqual(history.json.history.map((h) => h.revision).sort(), [1, 2])
+  await host.dispose()
+})
+
+test('dispose then reopen on the same root keeps data intact', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mem-adapter-reopen-'))
+  const first = makeHost({ config: { enabled: true, dataRoot: dir } })
+  const created = await first.call('/spaces/create', { method: 'POST', body: { ref: { category: 'project', projectKey: 'p-reopen' } } })
+  const spaceId = created.json.space.spaceId
+  await first.call('/save', {
+    method: 'POST',
+    body: { spaceId, title: '重开可读', body: '正文', source: { kind: 'user_stated', text: '正文', externalMessageId: 'r-1' } }
+  })
+  await first.dispose()
+  assert.equal(first.routes.size, 0)
+
+  const second = makeHost({ config: { enabled: true, dataRoot: dir } })
+  const list = await second.call('/list', { query: { spaceId } })
+  assert.equal(list.status, 200)
+  assert.equal(list.json.items.length, 1)
+  assert.equal(list.json.items[0].memory.title, '重开可读')
+  await second.dispose()
 })

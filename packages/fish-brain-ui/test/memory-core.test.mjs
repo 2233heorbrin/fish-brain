@@ -18,6 +18,12 @@ function caller(...spaceIds) {
   return { trusted: true, role: 'admin', allowedSpaces: spaceIds }
 }
 
+// Management caller for space creation. Ownership is recorded from this
+// trusted identity; data isolation in these tests still uses explicit grants.
+function admin() {
+  return { trusted: true, role: 'owner', ownerId: 'owner', canManageSpaces: true, allowedSpaces: [] }
+}
+
 function source(text, externalMessageId) {
   return { text, kind: 'user_stated', externalMessageId, sourceNamespace: 'test' }
 }
@@ -42,8 +48,8 @@ test('A space persists across close/reopen; A cannot read or correct B; unbound 
   try {
     let provider = await openProvider({ dataRoot: root })
     let service = await createMemoryService(provider)
-    const spaceA = await service.createSpace({ category: 'project', projectKey: 'proj-a', displayName: '甲项目' })
-    const spaceB = await service.createSpace({ category: 'project', projectKey: 'proj-b', displayName: '乙项目' })
+    const spaceA = await service.createSpace(admin(), { category: 'project', projectKey: 'proj-a', displayName: '甲项目' })
+    const spaceB = await service.createSpace(admin(), { category: 'project', projectKey: 'proj-b', displayName: '乙项目' })
 
     const saved = await service.saveMemory(caller(spaceA.spaceId), spaceA.spaceId, {
       title: '重要决定先讨论再执行', body: '老板确认过的正文', source: source('重要决定先讨论再执行', 'msg-1'),
@@ -91,7 +97,7 @@ test('idempotent same content; same source id with different content conflicts',
   try {
     provider = await openProvider({ dataRoot: root })
     const service = await createMemoryService(provider)
-    const space = await service.createSpace({ category: 'project', projectKey: 'idem', displayName: '幂等' })
+    const space = await service.createSpace(admin(), { category: 'project', projectKey: 'idem', displayName: '幂等' })
 
     const first = await service.saveMemory(caller(space.spaceId), space.spaceId, {
       title: '长期知识共用同一知识库', body: '正文A', source: source('正文A', 'stable-1')
@@ -120,7 +126,7 @@ test('correction keeps history; stale expectedRevision conflicts; old source tra
   try {
     provider = await openProvider({ dataRoot: root })
     const service = await createMemoryService(provider)
-    const space = await service.createSpace({ category: 'project', projectKey: 'rev', displayName: '纠错' })
+    const space = await service.createSpace(admin(), { category: 'project', projectKey: 'rev', displayName: '纠错' })
 
     const saved = await service.saveMemory(caller(space.spaceId), space.spaceId, {
       title: '记忆支持来源追溯与纠错', body: '原始正文', source: source('原始正文', 'rev-msg-1')
@@ -167,7 +173,7 @@ test('unknown space fails explicitly; empty result does not expand scope', async
   try {
     provider = await openProvider({ dataRoot: root })
     const service = await createMemoryService(provider)
-    const space = await service.createSpace({ category: 'project', projectKey: 'empty', displayName: '空空间' })
+    const space = await service.createSpace(admin(), { category: 'project', projectKey: 'empty', displayName: '空空间' })
     const empty = await service.listMemories(caller(space.spaceId), space.spaceId, { query: '不存在' })
     assert.equal(empty.length, 0)
     // Caller with a grant to a space that does not exist -> explicit not found.
@@ -185,3 +191,4 @@ test('unknown space fails explicitly; empty result does not expand scope', async
     await rm(root, { recursive: true, force: true })
   }
 })
+
