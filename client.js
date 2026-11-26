@@ -180,10 +180,19 @@ function installDataClient(React, ctx, component) {
         const onMessage = (event) => {
           if (!event.data || event.data.type !== 'fish-brain:navigate') return
           const target = event.data.view || 'chat'
-          /* DSH 注入的 ownerProp：宿主自己的视图切换入口 */
+          /* DSH 注入的 ownerProp：宿主自己的视图切换入口。
+             实测 fish-main 运行时 conversation.session 的 store 未注入（diag
+             sessionEntries:0/hasActions:false），openView/seat 两条链都会落空；
+             兜底走与外层「返回会话」同一条 layout.selectPanel(null) 路径。 */
           if (typeof openView === 'function') openView(target, undefined)
           else if (target === 'chat' && typeof seat.close === 'function') seat.close()
           else if (typeof seat.open === 'function') seat.open(target)
+          else {
+            try {
+              const layout = ctxRef && typeof ctxRef.get === 'function' ? ctxRef.get('layout') : null
+              if (layout && typeof layout.selectPanel === 'function') layout.selectPanel(null)
+            } catch (_) {}
+          }
         }
         window.addEventListener('message', onMessage)
 
