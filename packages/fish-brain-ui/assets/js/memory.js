@@ -9,6 +9,12 @@
   var ENDPOINT = '/api/fish-brain/events-projection'
   var SCHEMA = 'fish-brain-events-projection-v1'
   var MEM_BASE = '/api/fish-brain/memory'
+  // 来源性质（sourceKind）与内容类型（contentType）是两套不同维度，不混用。
+  var SOURCE_KIND_LABEL = {
+    user_stated: '用户明确表达',
+    system_extracted: '系统提炼',
+    model_inferred: '模型推断'
+  }
 
   var $ = function (id) { return document.getElementById(id) }
   var app = $('app')
@@ -118,12 +124,15 @@
   function updateSourceButton() {
     var b = $('memSpace')
     var search = $('memSearch')
+    var badge = document.querySelector('.app-ro')
     if (S.source === 'local') {
       b.textContent = '当前范围：' + (S.spaceName || '本地空间') + ' · 切换 ▾'
       if (search) { search.placeholder = '搜索本地空间记忆…'; search.setAttribute('aria-label', '搜索本地空间记忆') }
+      if (badge) { badge.textContent = '本地核心 · 可写'; badge.classList.add('is-local') }
     } else {
       b.textContent = '当前范围：只读投影 · 切换 ▾'
       if (search) { search.placeholder = '搜索只读投影记忆…'; search.setAttribute('aria-label', '搜索只读投影记忆') }
+      if (badge) { badge.textContent = '只读投影'; badge.classList.remove('is-local') }
     }
   }
 
@@ -347,7 +356,10 @@
 
     var meta = el('div', 'd-sec')
     meta.appendChild(el('h5', '', '属性'))
-    meta.appendChild(kv('记忆类型', n.kind || '—'))
+    // 来源性质与内容类型是两套维度：前者来自 sourceKind，后者来自 contentType。
+    // 只读投影未提供这两字段时如实标未知，不把来源性质冒充记忆类型。
+    meta.appendChild(kv('来源性质', SOURCE_KIND_LABEL[n.kind] || (n.kind && n.kind !== '—' ? n.kind : '未知')))
+    meta.appendChild(kv('内容类型', (n._m && n._m.contentType) || '未知'))
     meta.appendChild(kv('状态', n.status || '—'))
     meta.appendChild(kv('记录时间', fmtTime(n.at), true))
     meta.appendChild(kv('来源', safeRef(n.sourceRef), true))
@@ -587,10 +599,55 @@
   }
 
   // ---------- 空间面板 ----------
+  // Create a new project space through the real adapter. The host resolves the
+  // trusted admin identity; browser fields never grant authority. A non-admin
+  // caller receives SPACE_UNBOUND from the adapter and we surface it faithfully.
+  function openCreateSpace() {
+    modal('新建项目空间', function (body, wrap) {
+      var projectKey = field(body, '项目键（稳定标识）', 'input', { placeholder: '例如 proj-team-01' })
+      var display = field(body, '显示名称', 'input', { placeholder: '便于识别的名称' })
+      var ext = field(body, '空间标识（可选）', 'input', { placeholder: '项目内稳定空间 id，留空则单一空间' })
+      var note = el('div', 'mem-pop-note', '创建需要宿主授予的可信管理身份；此处仅提交目标标识，不提升权限。')
+      body.appendChild(note)
+      var actions = el('div', 'd-actions')
+      var save = el('button', 'd-btn', '创建空间')
+      save.type = 'button'
+      save.addEventListener('click', async function () {
+        if (!projectKey.value.trim()) { toast('请填写项目键'); return }
+        var ref = { category: 'project', projectKey: projectKey.value.trim(), displayName: display.value.trim() || projectKey.value.trim() }
+        if (ext.value.trim()) ref.externalSpaceId = ext.value.trim()
+        try {
+          var resp = await fetch(MEM_BASE + '/spaces/create', {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ref: ref })
+          })
+          var data = await resp.json()
+          if (data.ok !== true) throw new Error(data.code === 'SPACE_UNBOUND' ? '无可信管理身份，不能创建空间' : (data.message || 'HTTP ' + resp.status))
+          wrap.remove()
+          toast('项目空间已创建')
+          await loadSpaces()
+          if (data.space && data.space.spaceId) chooseSource('local', data.space.spaceId, data.space.displayName)
+          else renderSpacePop()
+        } catch (err) { toast('创建失败：' + String(err.message || err)) }
+      })
+      actions.appendChild(save)
+      var cancel = el('button', 'd-btn', '取消')
+      cancel.type = 'button'
+      cancel.addEventListener('click', function () { wrap.remove() })
+      actions.appendChild(cancel)
+      body.appendChild(actions)
+    })
+  }
+
   function renderSpacePop() {
     var pop = $('memSpacePop')
     clear(pop)
     pop.appendChild(el('div', 'mem-pop-h', '查看范围 / 数据源'))
+    if (S.memEnabled) {
+      var createBtn = el('button', 'd-btn mem-space-create', '+ 新建项目空间')
+      createBtn.type = 'button'
+      createBtn.addEventListener('click', function () { openCreateSpace() })
+      pop.appendChild(createBtn)
+    }
     var ro = el('div', 'mem-pop-item' + (S.source === 'readonly' ? ' is-on' : ''))
     ro.appendChild(el('i', ''))
     ro.appendChild(el('span', '', '只读投影（参考视图）'))
