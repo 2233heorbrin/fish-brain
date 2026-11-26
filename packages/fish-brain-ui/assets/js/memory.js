@@ -173,7 +173,7 @@
     }
     var list = visibleNodes()
     if (!list.length) {
-      host.appendChild(stateBlock('无匹配记忆', '当前空间内没有符合筛选条件的记忆。可调整搜索或筛选条件。'))
+      host.appendChild(stateBlock('无匹配记忆', '当前只读投影范围内没有符合筛选条件的记忆。可调整搜索或筛选条件。'))
       return
     }
     list.forEach(function (n) {
@@ -310,7 +310,7 @@
   function renderSpacePop() {
     var pop = $('memSpacePop')
     clear(pop)
-    pop.appendChild(el('div', 'mem-pop-h', '选择空间（只读展示）'))
+    pop.appendChild(el('div', 'mem-pop-h', '查看范围（只读展示，无空间隔离契约）'))
     var cur = el('div', 'mem-pop-item is-on')
     cur.appendChild(el('i', ''))
     var cs = el('span', '', '只读投影（当前视图）')
@@ -342,8 +342,8 @@
     dw.appendChild(head)
 
     var s0 = el('div', 'dw-sec')
-    s0.appendChild(el('h4', '', '当前空间'))
-    s0.appendChild(el('div', 'dw-space', '只读投影 · 当前视图（无空间隔离契约）'))
+    s0.appendChild(el('h4', '', '查看范围'))
+    s0.appendChild(el('div', 'dw-space', '只读投影默认视图（接口未提供空间隔离契约，条目来自同一默认作用域）'))
     dw.appendChild(s0)
 
     var b = S.binding || {}
@@ -351,7 +351,7 @@
     s1.appendChild(el('h4', '', '绑定与目录（可核实信息）'))
     s1.appendChild(dwkv('宿主', b.profile || '未核实'))
     s1.appendChild(dwkv('端口', b.port != null ? String(b.port) : '未核实'))
-    s1.appendChild(dwkv('数据目录', '只读投影未返回目录路径（不虚构）'))
+    s1.appendChild(dwkv('数据目录', '当前接口未提供目录路径；可核实来源指针：events-projection · region=memory'))
     s1.appendChild(dwkv('写入', '关闭（readOnly / writebackMode=off）'))
     dw.appendChild(s1)
 
@@ -363,22 +363,23 @@
     dw.appendChild(s2)
 
     var s3 = el('div', 'dw-sec')
-    s3.appendChild(el('h4', '', '新记忆默认策略（当前空间）'))
+    s3.appendChild(el('h4', '', '新记忆默认策略（接口未提供配置）'))
     var radios = el('div', 'dw-radio-row')
-    radios.appendChild(radio('普通保留（允许自动归档）', '只读展示：默认选中，策略写入未接入', true))
-    radios.appendChild(radio('固定保留（不自动归档）', '只读展示：策略写入未接入', false))
+    radios.appendChild(radio('普通保留（允许自动归档）', '接口未返回策略配置，未接入 / 未知', false))
+    radios.appendChild(radio('固定保留（不自动归档）', '接口未返回策略配置，未接入 / 未知', false))
     s3.appendChild(radios)
-    s3.appendChild(el('div', 'dw-note', '已有记忆逐条设置；固定保留不等于每次注入。只读视图不保存策略，仅展示口径。'))
+    s3.appendChild(el('div', 'dw-note', '两项为独立功能口径展示，只读接口未返回实际配置，均不预勾为已生效。已有记忆逐条设置；固定保留不等于每次注入。'))
     dw.appendChild(s3)
 
     var s4 = el('div', 'dw-sec')
     s4.appendChild(el('h4', '', '参与回答'))
-    var chk = el('div', 'dw-check is-on')
+    var chk = el('div', 'dw-check')
     var cb = el('span', 'cb', '')
     chk.appendChild(cb)
     chk.appendChild(el('span', '', '新记忆默认参与回答'))
+    chk.appendChild(el('span', 'st', '未接入 / 未知'))
     s4.appendChild(chk)
-    s4.appendChild(el('div', 'dw-note', '独立开关，与保留策略互斥项分开；只读视图不保存。'))
+    s4.appendChild(el('div', 'dw-note', '独立开关，与保留策略互斥项分开；只读接口未返回实际配置，不预勾为已开启。'))
     dw.appendChild(s4)
 
     var s5 = el('div', 'dw-sec')
