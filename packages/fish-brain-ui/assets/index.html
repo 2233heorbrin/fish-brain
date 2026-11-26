@@ -4,55 +4,101 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:,">
-<title>鱼的脑 · 统一全脑事件星图</title>
+<title>鱼的脑 · 记忆工作台</title>
 <link rel="stylesheet" href="/api/fish-brain/css/base.css">
 <link rel="stylesheet" href="/api/fish-brain/css/shell.css">
 <link rel="stylesheet" href="/api/fish-brain/css/brain.css">
+<link rel="stylesheet" href="/api/fish-brain/css/memory.css">
 </head>
 <body>
-<div class="ws" id="ws">
-  <header class="ws-head">
-    <div class="ws-brand">
-      <b>鱼的脑</b>
-      <span class="ws-ro">只读</span>
-      <span class="ws-bind" id="wsBind">fish-main · 55299</span>
+<div class="app" id="app">
+  <div class="app-tabs" role="tablist" aria-label="鱼的脑视图">
+    <button class="app-tab is-on" data-view="brain" type="button" role="tab" aria-selected="true">鱼的脑</button>
+    <button class="app-tab" data-view="memory" type="button" role="tab" aria-selected="false">记忆</button>
+    <span class="app-ro">只读 · 内置本地记忆</span>
+  </div>
+  <div class="app-main">
+    <!-- 视图一：原全脑事件星图（界面保留，ID 与 app.js 绑定不变） -->
+    <div class="app-view is-on" data-view="brain">
+      <div class="ws" id="ws">
+        <header class="ws-head">
+          <div class="ws-brand">
+            <b>鱼的脑</b>
+            <span class="ws-ro">只读</span>
+            <span class="ws-bind" id="wsBind">fish-main · 55299</span>
+          </div>
+          <div class="ws-tools">
+            <input class="ws-search" id="wsSearch" type="search" placeholder="搜索内容 / 事件" aria-label="搜索节点">
+            <button class="ws-btn" id="wsRegionBtn" type="button" aria-haspopup="true" aria-expanded="false">全部脑区</button>
+            <button class="ws-btn" id="wsTimeBtn" type="button" aria-haspopup="true" aria-expanded="false">全部时间</button>
+            <span class="ws-div"></span>
+            <button class="ws-btn ws-ghost" id="wsReset" type="button">复位视角</button>
+            <button class="ws-btn ws-ghost" id="wsPause" type="button">暂停动画</button>
+            <button class="ws-back" id="wsBack" type="button">返回对话</button>
+          </div>
+        </header>
+        <nav class="ws-nav" id="wsNav" role="tablist" aria-label="脑区筛选">
+          <button class="ws-tab is-on" data-region="all" type="button" role="tab" aria-selected="true">全部</button>
+          <button class="ws-tab" data-region="personality" type="button" role="tab" aria-selected="false"><i class="dot"></i>人格</button>
+          <button class="ws-tab" data-region="memory" type="button" role="tab" aria-selected="false"><i class="dot"></i>记忆</button>
+          <button class="ws-tab" data-region="mood" type="button" role="tab" aria-selected="false"><i class="dot"></i>心情</button>
+          <button class="ws-tab" data-region="thinking" type="button" role="tab" aria-selected="false"><i class="dot"></i>思考</button>
+          <button class="ws-tab" data-region="execution" type="button" role="tab" aria-selected="false"><i class="dot"></i>执行</button>
+          <button class="ws-tab" data-region="evidence" type="button" role="tab" aria-selected="false"><i class="dot"></i>证据</button>
+          <span class="ws-count" id="wsCount"></span>
+        </nav>
+        <main class="ws-main" id="wsMain" data-panel="off">
+          <section class="ws-stage" id="wsStage">
+            <canvas id="wsCanvas" tabindex="0" aria-label="全脑事件星图，可拖动与缩放"></canvas>
+            <div class="ws-status" id="wsStatus" hidden role="status"></div>
+            <div class="ws-empty" id="wsEmpty" hidden></div>
+            <div class="ws-hint" id="wsHint">滚轮缩放 · 拖动平移 · 点击节点看详情 · 双击复位</div>
+          </section>
+          <aside class="ws-panel" id="wsPanel" aria-live="polite"></aside>
+        </main>
+      </div>
     </div>
-
-    <div class="ws-tools">
-      <input class="ws-search" id="wsSearch" type="search" placeholder="搜索内容 / 事件" aria-label="搜索节点">
-      <button class="ws-btn" id="wsRegionBtn" type="button" aria-haspopup="true" aria-expanded="false">全部脑区</button>
-      <button class="ws-btn" id="wsTimeBtn" type="button" aria-haspopup="true" aria-expanded="false">全部时间</button>
-      <span class="ws-div"></span>
-      <button class="ws-btn ws-ghost" id="wsReset" type="button">复位视角</button>
-      <button class="ws-btn ws-ghost" id="wsPause" type="button">暂停动画</button>
-      <button class="ws-back" id="wsBack" type="button">返回对话</button>
+    <!-- 视图二：记忆工作台（复用只读 events-projection 的 memory 节点） -->
+    <div class="app-view" data-view="memory">
+      <div class="mem" id="mem">
+        <header class="mem-head">
+          <div class="mem-head-top">
+            <h1 class="mem-h1">记忆</h1>
+            <div class="mem-head-actions">
+              <button class="mem-manage" id="memManage" type="button">记忆管理</button>
+              <button class="mem-back" id="memBack" type="button">返回对话</button>
+            </div>
+          </div>
+          <div class="mem-filters" id="memFilters">
+            <div class="mem-search-wrap">
+              <input class="mem-search" id="memSearch" type="search" placeholder="搜索记忆标题 / 摘要" aria-label="搜索记忆">
+            </div>
+            <button class="mem-space" id="memSpace" type="button" aria-haspopup="true" aria-expanded="false">当前空间：内置本地记忆 · 切换 ▾</button>
+            <label class="mem-sel">人物<select id="memPerson" disabled><option value="">未接入</option></select></label>
+            <label class="mem-sel">主题<select id="memTopic" disabled><option value="">未接入</option></select></label>
+            <label class="mem-sel">时间<select id="memTime"><option value="all">全部时间</option></select></label>
+            <label class="mem-sel">类型<select id="memKind"><option value="all">全部类型</option></select></label>
+            <label class="mem-sel">状态<select id="memStatus"><option value="all">全部状态</option></select></label>
+          </div>
+        </header>
+        <main class="mem-body" id="memBody">
+          <section class="mem-list" id="memList" aria-label="记忆列表"></section>
+          <aside class="mem-detail" id="memDetail" aria-live="polite"></aside>
+        </main>
+        <footer class="mem-foot">
+          <span class="mem-foot-text" id="memFootText">存储：内置本地（只读）　｜　记忆插件：内置实现（只读）</span>
+          <button class="mem-loc" id="memLoc" type="button">查看位置</button>
+        </footer>
+        <div class="mem-space-pop" id="memSpacePop" hidden></div>
+        <div class="mem-drawer" id="memDrawer" hidden></div>
+        <div class="mem-toast" id="memToast" hidden role="status"></div>
+      </div>
     </div>
-  </header>
-
-  <nav class="ws-nav" id="wsNav" role="tablist" aria-label="脑区筛选">
-    <button class="ws-tab is-on" data-region="all" type="button" role="tab" aria-selected="true">全部</button>
-    <button class="ws-tab" data-region="personality" type="button" role="tab" aria-selected="false"><i class="dot"></i>人格</button>
-    <button class="ws-tab" data-region="memory" type="button" role="tab" aria-selected="false"><i class="dot"></i>记忆</button>
-    <button class="ws-tab" data-region="mood" type="button" role="tab" aria-selected="false"><i class="dot"></i>心情</button>
-    <button class="ws-tab" data-region="thinking" type="button" role="tab" aria-selected="false"><i class="dot"></i>思考</button>
-    <button class="ws-tab" data-region="execution" type="button" role="tab" aria-selected="false"><i class="dot"></i>执行</button>
-    <button class="ws-tab" data-region="evidence" type="button" role="tab" aria-selected="false"><i class="dot"></i>证据</button>
-    <span class="ws-count" id="wsCount"></span>
-  </nav>
-
-  <main class="ws-main" id="wsMain" data-panel="off">
-    <section class="ws-stage" id="wsStage">
-      <canvas id="wsCanvas" tabindex="0" aria-label="全脑事件星图，可拖动与缩放"></canvas>
-      <div class="ws-status" id="wsStatus" hidden role="status"></div>
-      <div class="ws-empty" id="wsEmpty" hidden></div>
-      <div class="ws-hint" id="wsHint">滚轮缩放 · 拖动平移 · 点击节点看详情 · 双击复位</div>
-    </section>
-    <aside class="ws-panel" id="wsPanel" aria-live="polite"></aside>
-  </main>
+  </div>
 </div>
-
 <script src="/api/fish-brain/js/event-graph.js"></script>
 <script src="/api/fish-brain/js/views.js"></script>
 <script src="/api/fish-brain/js/app.js"></script>
+<script src="/api/fish-brain/js/memory.js"></script>
 </body>
 </html>

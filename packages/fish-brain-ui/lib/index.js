@@ -14,9 +14,11 @@ const ASSETS = new Map([
   ['/api/fish-brain/css/base.css', ['css/base.css', 'text/css; charset=utf-8']],
   ['/api/fish-brain/css/shell.css', ['css/shell.css', 'text/css; charset=utf-8']],
   ['/api/fish-brain/css/brain.css', ['css/brain.css', 'text/css; charset=utf-8']],
+  ['/api/fish-brain/css/memory.css', ['css/memory.css', 'text/css; charset=utf-8']],
   ['/api/fish-brain/js/event-graph.js', ['js/event-graph.js', 'text/javascript; charset=utf-8']],
   ['/api/fish-brain/js/views.js', ['js/views.js', 'text/javascript; charset=utf-8']],
-  ['/api/fish-brain/js/app.js', ['js/app.js', 'text/javascript; charset=utf-8']]
+  ['/api/fish-brain/js/app.js', ['js/app.js', 'text/javascript; charset=utf-8']],
+  ['/api/fish-brain/js/memory.js', ['js/memory.js', 'text/javascript; charset=utf-8']]
 ])
 
 const REGION_META = {

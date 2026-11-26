@@ -18,7 +18,7 @@
  *    宿主 tab onClick 的同一套状态机，而不是坐标点击或中文文本遍历。
  *  - conversation.view 里只有唯一一个 FishBrainWorkspace：槽位内是 0 高度测量锚点，
  *    唯一的 iframe 挂在 document.body 下的固定定位 Portal，覆盖标签栏以下整个会话界面。
- *  - settings.section 只有轻量入口页：无 canvas、无 iframe、只有一个「打开星图」按钮。
+ *  - settings.section 只保留工具与协作闸门；鱼的脑主入口在宿主主侧栏，会话顶栏入口保留。
  *  - 「返回对话」由 iframe postMessage → 父组件调用 openView('chat')。
  * ============================================================ */
 window.__ModuleLoader__.load({
@@ -295,20 +295,66 @@ function installDataClient(React, ctx, component) {
       })
     }
 
+    /* ---------- 宿主主侧栏入口：一等工作区面板 + currentColor 图标 ---------- */
+    /* backToConversation 只做软探测：layout 服务不存在时静默不动作，不把 layout 加进 inject。 */
+    const backToConversation = ctx => () => {
+      const layout = ctx && typeof ctx.get === 'function' ? ctx.get('layout') : null
+      if (layout && typeof layout.selectPanel === 'function') layout.selectPanel(null)
+    }
+
+    function FishBrainSidebarIcon({ size, active } = {}) {
+      const edge = typeof size === 'number' && size > 0 ? Math.min(20, Math.max(16, size)) : 18
+      return React.createElement('svg', {
+        width: edge, height: edge, viewBox: '0 0 24 24', fill: 'none',
+        stroke: 'currentColor', 'stroke-width': active ? 2 : 1.7,
+        'stroke-linecap': 'round', 'stroke-linejoin': 'round',
+        'aria-hidden': 'true', focusable: 'false', className: 'fish-brain-panel-icon'
+      },
+        React.createElement('path', { d: 'M12 3 3 8l9 5 9-5-9-5Z' }),
+        React.createElement('path', { d: 'M3 13l9 5 9-5' }))
+    }
+
+    function FishBrainMainPage({ backToConversation: back } = {}) {
+      return React.createElement('div', {
+        'data-fish-brain-main': 'true',
+        style: { display: 'flex', flexDirection: 'column', width: '100%', height: '100%', boxSizing: 'border-box' }
+      },
+        React.createElement('div', {
+          'data-fish-brain-mainbar': 'true',
+          style: {
+            flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: '10px',
+            padding: '8px 12px', borderBottom: '1px solid rgba(128,128,128,.22)',
+            color: '#E8EBEE', background: 'rgba(10,12,14,.96)'
+          }
+        },
+          React.createElement('button', {
+            type: 'button',
+            'data-fish-brain-back': 'true',
+            onClick: typeof back === 'function' ? back : undefined,
+            style: {
+              padding: '5px 12px', borderRadius: '6px', border: '1px solid #3B6E68',
+              background: '#1D4B46', color: '#E4F0ED', cursor: 'pointer', fontSize: '12px'
+            }
+          }, '返回会话')),
+        React.createElement('div', {
+          style: { flex: '1 1 auto', minHeight: 0, position: 'relative' }
+        }, React.createElement(FishBrainWorkspace))
+      )
+    }
+
     /* 通用开关状态：读/写宿主 gate 端点；保存失败如实回滚并报错，不留虚假成功。 */
-    function useGateState(path, available) {
+    function useGateState(path) {
       const [state, setState] = React.useState({ enabled: false, loaded: false, saving: false, error: '' })
       const ref = React.useRef(state)
       ref.current = state
       React.useEffect(() => {
         let alive = true
-        if (!available) return () => { alive = false }
         fetch(path, { credentials: 'same-origin', cache: 'no-store' })
           .then((r) => (r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status))))
           .then((d) => { if (alive) setState({ enabled: d && d.enabled === true, loaded: true, saving: false, error: '' }) })
           .catch(() => { if (alive) setState({ enabled: false, loaded: true, saving: false, error: '开关状态读取失败，后端按「关闭」处理。' }) })
         return () => { alive = false }
-      }, [path, available])
+      }, [path])
       const toggle = React.useCallback(() => {
         const snapshot = ref.current
         if (snapshot.saving || !snapshot.loaded) return
@@ -334,18 +380,16 @@ function installDataClient(React, ctx, component) {
       return [state, toggle]
     }
 
-    /* ---------- 轻量设置入口页：无 Canvas、无 iframe、单按钮 ---------- */
+    /* ---------- 轻量设置入口页：仅保留工具与协作闸门 ---------- */
     function BrainEntryPage(props) {
       const [hint, setHint] = React.useState('')
-      const [runtime, setRuntime] = React.useState(null)
-      const available = runtime?.dependencies?.status === 'ready'
 
       /* 「多 Agent 协作」开关：读的是宿主 fish-agent-collab-gate 的真实准入状态。
          关闭时由该插件的 tools.guard 拒绝 subagent / subagent_fork 的执行，
          因此这里展示的只是事实回显，不是一个纯装饰的开关。 */
       /* 两个开关共用同一套读写与回滚逻辑：工程工具在上，子 Agent 在下。 */
-      const [eng, onToggleEng] = useGateState('/api/fish-eng-tools/state', available)
-      const [collab, onToggleCollab] = useGateState('/api/fish-collab-gate/state', available)
+      const [eng, onToggleEng] = useGateState('/api/fish-eng-tools/state')
+      const [collab, onToggleCollab] = useGateState('/api/fish-collab-gate/state')
 
       /* 主题：设置面板本体是浅色硬编码，深色主题下 token 不一定可取到，
          因此这些开关显式跟随 body[data-ds-dark-theme]，不依赖变量回退。 */
@@ -440,40 +484,15 @@ function installDataClient(React, ctx, component) {
           fontFamily: '-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif'
         }
       }, [
-        React.createElement('div', { key: 'head', style: { display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '4px' } }, [
-          React.createElement('h2', { key: 't', style: { margin: 0, fontSize: '16px', fontWeight: 500 } }, '鱼的脑'),
-          React.createElement('span', { key: 'v', style: { fontSize: '11px', color: dark ? '#AEB5BB' : '#5A6670', fontFamily: 'monospace' } }, 'v0.0.3')
-        ]),
-        React.createElement('p', { key: 'sub', style: { margin: '0 0 18px', fontSize: '12px', color: dark ? '#AEB5BB' : '#5A6670' } },
-          '统一全脑事件星图 · 只读投影'),
-        React.createElement(FishDataPanel, { key: 'data', onState: setRuntime }),
-        box({ key: 'meta', marginBottom: '18px' }, [
-          row('状态', available ? '已启用' : '尚未挂载鱼脑'),
-          row('当前绑定', runtime?.profileDir || '读取中'),
-          row('数据来源', '正式只读事件投影（运行时从权威文件动态构建）'),
-          row('安全边界', '只读；不写入、删除或遗忘记忆；不启用 Auto Capture / Embedding / 鱼的手')
-        ]),
         React.createElement('p', {
           key: 'note',
-          style: { margin: '0 0 18px', fontSize: '12px', lineHeight: '1.8', color: dark ? '#C2C9CF' : '#4C5761' }
-        }, '星图展示人格、记忆、心情、思考、执行与证据中的具体中文内容或事件。缺摘要、缺时间、缺权威关系时明确显示「不可用」，不生成、不猜测。'),
-        /* 「打开星图」在左；右侧两个开关上下排列（工程工具在上、子 Agent 在下）；窄屏整列下移 */
+          style: { margin: '0 0 16px', fontSize: '12px', lineHeight: '1.8', color: dark ? '#C2C9CF' : '#4C5761' }
+        }, '鱼的脑的主入口已移至宿主主侧栏（会话顶栏入口保留）。「鱼的脑」工作区含两个标签：鱼的脑（事件星图）与记忆（只读记忆工作台）。这里仅保留与鱼脑配套的工具与协作闸门开关。'),
+        /* 两个开关上下排列（工程工具在上、子 Agent 在下）；不再提供重复的「打开星图」按钮 */
         React.createElement('div', {
           key: 'actions',
           style: { display: 'flex', alignItems: 'flex-start', gap: '16px', flexWrap: 'wrap' }
         }, [
-          React.createElement('button', {
-            key: 'open',
-            type: 'button',
-            'data-fish-brain-open': 'true',
-            disabled: !available,
-            onClick: onOpen,
-            style: {
-              flex: '0 0 auto',
-              padding: '9px 20px', borderRadius: '7px', border: '1px solid #3B6E68',
-              background: '#1D4B46', color: '#E4F0ED', fontSize: '13px', cursor: 'pointer'
-            }
-          }, '打开星图'),
           React.createElement('div', {
             key: 'switches',
             style: { flex: '1 1 320px', minWidth: '320px', display: 'flex', flexDirection: 'column', gap: '10px' }
@@ -576,7 +595,7 @@ function installDataClient(React, ctx, component) {
         }
       } catch (_) {}
 
-      /* 1) 会话顶栏入口：与「对话 / 轨迹」同级的原生视图 */
+      /* 1) 会话顶栏入口：保守保留，避免破坏现有行为 */
       ctx.slots.inject('conversation.view', () => ctx.slots.register({
         name: 'conversation.view',
         id: VIEW_ID,
@@ -584,15 +603,29 @@ function installDataClient(React, ctx, component) {
         label: () => '鱼的脑'
       }, FishBrainWorkspace))
 
-      /* 2) 设置侧边栏入口：轻量入口页，不含 Canvas */
+      /* 2) 宿主主侧栏入口：一等工作区面板 + 侧栏图标；返回会话走 layout 软探测 */
+      ctx.slots.inject('main', () => ctx.slots.register({
+        name: 'main',
+        key: VIEW_ID,
+        label: () => '鱼的脑',
+        inject: () => ({ backToConversation: backToConversation(ctx) })
+      }, FishBrainMainPage))
+      ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+        name: 'sidebar.panellist',
+        id: VIEW_ID,
+        order: 20,
+        label: () => '鱼的脑'
+      }, FishBrainSidebarIcon))
+
+      /* 3) 设置子栏只保留工具与协作闸门，不再是鱼的脑入口 */
       ctx.slots.inject('settings.section', () => ctx.slots.register({
         name: 'settings.section',
         id: 'fish-brain',
         order: 18,
-        label: () => '鱼的脑'
+        label: () => '工具与协作'
       }, BrainEntryPage))
 
-      /* 3) 常驻桥接：复用宿主 conversationStore handle，让 renderer 注入真实 actions。
+      /* 4) 常驻桥接：复用宿主 conversationStore handle，让 renderer 注入真实 actions。
          apply() 阶段宿主注册项可能还没挂载，因此把句柄解析做成 register 时的惰性函数：
          SlotRegistry._register 会在注册那一刻调用它，那时 conversation.session
          已经声明好 store。这是宿主自己的 store 实例，不会 create 出第二份。 */
@@ -608,7 +641,7 @@ function installDataClient(React, ctx, component) {
         /* 桥接不可用时：设置页按钮退化为提示文案，两个正式入口不受影响 */
       }
 
-      /* 4) 插件卸载：清掉模块级引用，避免残留监听器 */
+      /* 5) 插件卸载：清掉模块级引用，避免残留监听器 */
       ctx.effect(() => () => {
         seat.open = null
         seat.close = null

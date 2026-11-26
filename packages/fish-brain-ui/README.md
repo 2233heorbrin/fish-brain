@@ -6,8 +6,8 @@ fish-brain-suite 的「鱼的脑」只读前端模块（前端工作块 8D 正�
 
 | 入口 | 槽位 | id | order | 渲染 |
 |---|---|---|---|---|
-| 会话顶栏 | `conversation.view` | `fish-brain` | 40 | 唯一的 `FishBrainWorkspace`（iframe → `/api/fish-brain/ui`） |
-| 设置侧边栏 | `settings.section` | `fish-brain` | 18 | 轻量入口页：状态 + 只读边界 + 唯一「打开星图」按钮（无 Canvas、无 iframe） |
+| 会话顶栏 | `conversation.view` | `fish-brain` | 40 | 唯一的 `FishBrainWorkspace`（iframe → `/api/fish-brain/ui`），即「鱼的脑」主入口 |
+| 设置侧边栏 | `settings.section` | `fish-brain` | 18 | 「工具与协作」：只读边界说明 + 工程工具/子 Agent 两个闸门开关；不再重复「鱼的脑」入口按钮 |
 
 两个入口指向同一个 `FishBrainWorkspace`，不复制第二份 Canvas、不维护两套筛选或状态。
 设置页按钮走 DSH 自己的 `conversationStore.actions.setView` +
@@ -23,7 +23,7 @@ fish-brain-suite 的「鱼的脑」只读前端模块（前端工作块 8D 正�
 | `GET /api/fish-brain/evidence` | 既有证据摘要 |
 | `GET /api/fish-brain/events` | 既有 SSE；保留 `snapshot` 事件兼容旧消费者 |
 | `GET /api/fish-brain/events-projection` | **新增**：`fish-brain-events-projection-v1` 统一事件星图投影 |
-| `GET /api/fish-brain/ui` 及 css/js | 正式星图工作区静态资源 |
+| `GET /api/fish-brain/ui` 及 css/js | 正式工作区静态资源（星图 + 记忆工作台，含 `memory.css` / `memory.js`） |
 
 全部路由仅 `GET` / `HEAD`，无写入路由。
 
@@ -56,7 +56,11 @@ fish-brain-suite 的「鱼的脑」只读前端模块（前端工作块 8D 正�
 复位视角、暂停动画、返回对话；五脑区枢纽 + 具体中文事件节点 + 右侧详情面板。
 缺摘要 / 时间 / 关系时明确显示「不可用」。支持拖动、缩放、节点选择与键盘基本操作。
 
-正式页面不含 DSH 外壳、Demo 会话内容或 DEMO 标识，只保留星图工作区本身。
+顶部恰好两个视图标签「鱼的脑」/「记忆」；「鱼的脑」为原全脑事件星图，「记忆」为只读记忆工作台。
+记忆工作台从 `events-projection` 的 `memory` region 读取真实 active 条目（脱敏摘要），左列表 + 右详情；
+空间切换、跨空间查找、人物/主题筛选、来源纠错写入、插件后端切换、归档/停止参与/同空间合并/删除
+在当前只读契约下均明确标注「未接入」并禁用，不展示演示数据、不做遗忘曲线、不提供一键清空。
+正式页面不含 DSH 外壳、Demo 会话内容或 DEMO 标识，只保留工作区本身。
 
 ## 测试
 
