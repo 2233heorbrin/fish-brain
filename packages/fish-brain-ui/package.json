@@ -7,6 +7,10 @@
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
+    "./memory/core": "./lib/memory/core.js",
+    "./memory/provider": "./lib/memory/provider.js",
+    "./memory/service": "./lib/memory/service.js",
+    "./memory/adapter": "./lib/memory/adapter.js",
     "./package.json": "./package.json"
   },
   "files": [

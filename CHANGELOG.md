@@ -11,6 +11,17 @@
 - 新增只读资源 `css/memory.css`、`js/memory.js`，配色在 `.mem` 作用域内独立，不覆盖星图变量。
 - 说明：以上仅前端只读展示，未新增数据库、后端、写入或整脑客户端；公开包与本机私有 suite 接线的兼容在首版安装前另行核对。
 
+## Unreleased（feat/memory-core-v1，本地候选，未发布）
+
+### fish-brain-ui：内置本地记忆核心（可选，默认关闭）
+
+- 新增 `lib/memory/{core,provider,service,adapter}.js`：原生 `node:sqlite` 每空间独立库，来源 / 当前版本 / 修订历史同事务；`memory-core-v1` 契约，同源同内容幂等、同源不同内容冲突不静默丢弃、纠错 `expectedRevision` 乐观并发并保留不可变历史，`memoryId` 不随纠错变化。
+- 记忆工作台新增本地数据源：仅在宿主启用 `capabilities` 时才探测并注册；用户经空间浮层明确选择本地项目空间后，列表/详情/来源/历史/保存/纠错走新 memory API。默认仍为只读 `events-projection`，两套数据不混查。
+- 信任边界：`spaceId` 仅为目标标识，浏览器自报 `sessionId`/`role` 不提权；唯一可信入口是宿主 `resolveTrustedCaller`，无映射返回 `SPACE_UNBOUND`，空结果不扩范围；不自动给 fish/standard/Worker 注入私人记忆工具。
+- 默认关闭时不打开数据库、不加载 `node:sqlite`，缺少该内置模块的只读安装照常工作；旧 `events-projection` readOnly/schema、星图与 `fish_memory_search` 契约不变。
+- 新增导出 `fish-brain-ui/memory/{core,provider,service,adapter}`；新增 `test/memory-core.test.mjs` 覆盖持久化/隔离/幂等/冲突/纠错历史/空间边界（6/6 通过）。
+- 本阶段为本地候选：未推远端、未安装或重启 fish-main、未改真实绑定数据、未开启自动采集或模型提炼。
+
 ## 0.0.3 — 2026-11-16
 
 ### 独立绑定与运行

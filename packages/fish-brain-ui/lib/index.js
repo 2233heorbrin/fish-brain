@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { applyMemoryApi } from './memory/adapter.js'
 
 export const name = 'fish-brain-ui'
 export const inject = ['connection']
@@ -716,6 +717,11 @@ function stableProjectionDigest(projection) {
 }
 
 export function apply(ctx, config) {
+  // Built-in local memory API. Off by default: without config.memory.enabled,
+  // no provider opens and node:sqlite is never imported, so read-only installs
+  // on hosts lacking the built-in module keep starting normally.
+  const memoryResult = applyMemoryApi(ctx, config.memory || {})
+
   const live = new Map()
   ctx.effect(() => () => {
     for (const [controller, timer] of live) {

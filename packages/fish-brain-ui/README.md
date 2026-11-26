@@ -62,6 +62,33 @@ fish-brain-suite 的「鱼的脑」只读前端模块（前端工作块 8D 正�
 在当前只读契约下均明确标注「未接入」并禁用，不展示演示数据、不做遗忘曲线、不提供一键清空。
 正式页面不含 DSH 外壳、Demo 会话内容或 DEMO 标识，只保留工作区本身。
 
+## 内置本地记忆核心（可选，默认关闭）
+
+记忆工作台保留上述只读 `events-projection` 契约不变。另有一套**独立的本地管理 API**，
+仅在宿主显式启用时才注册；默认关闭时不会打开任何数据库、也不会加载 `node:sqlite`，
+因此在缺少该内置模块的只读安装上照常工作。
+
+| 路由 | 方法 | 说明 |
+|---|---|---|
+| `GET /api/fish-brain/memory/capabilities` | GET/HEAD | 能力探测；关闭时返回 `enabled:false` |
+| `GET /api/fish-brain/memory/spaces` | GET/HEAD | 当前可信调用者可见的空间 |
+| `POST /api/fish-brain/memory/spaces/create` | POST | 需可信 admin 上下文 |
+| `GET /api/fish-brain/memory/{list,detail,history,source}` | GET/HEAD | 空间内记忆/历史/来源读取 |
+| `POST /api/fish-brain/memory/{save,correct}` | POST | 保存与纠错（来源+当前版本+历史同事务） |
+
+- 存储：原生 `node:sqlite`，每空间一个 `memory.sqlite3`，WAL 事务；
+  数据根由宿主绑定提供，模块路径内不写死任何本机绝对路径。
+- 契约：`memory-core-v1`。来源身份 `sourceId` + 内容哈希 `sha256`；同源同内容幂等复用，
+  同源不同内容返回 `SOURCE_CONTENT_CONFLICT` 不静默丢弃；纠错用 `expectedRevision`
+  乐观并发，追加不可变历史后再更新当前指针，`memoryId` 不随纠错变化、旧版本与来源不消失。
+- 信任边界：`spaceId` 只是目标标识。浏览器自报的 `sessionId`/`role`/`userId` **不会提权**；
+  唯一可信入口是宿主的 `config.resolveTrustedCaller(request)`。无映射时数据路由返回
+  `SPACE_UNBOUND`，空结果不扩大范围。本模块不自动给 fish/standard/Worker 注入私人记忆工具。
+- 隔离：旧 5 份只读文档与 `fish_memory_search` 保持原来源，不默认混查、不迁移、
+  不把空间正文灌进全局投影；页面不新增第三个顶部标签或宿主平级菜单。
+- 导出：`fish-brain-ui/memory/{core,provider,service,adapter}`。core/provider 不依赖 DSH/浏览器，
+  adapter 负责认证、绑定与 HTTP。
+
 ## 测试
 
 ```bash
@@ -72,6 +99,9 @@ npm test
 `test/projection.test.mjs` 覆盖既有只读契约；
 `test/integration.test.mjs` 覆盖 8D 第九节的双入口、单按钮无 Canvas、同一工作区、
 投影结构、权威来源、只读路由、SSE 幂等、生命周期清理。
+`test/memory-core.test.mjs` 覆盖本地核心的稳定键、保留/参与独立、跨重启持久化与空间隔离
+（A 不能读改 B）、同源幂等与冲突、纠错历史与版本冲突、`SPACE_UNBOUND`/空结果不扩范围。
+`test/memory-core-reopen-probe.mjs` 是独立进程读同库的探针（非 test 文件，需手工运行）。
 
 ## 边界
 
