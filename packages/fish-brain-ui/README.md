@@ -77,13 +77,20 @@ fish-brain-suite 的「鱼的脑」只读前端模块（前端工作块 8D 正�
 | `POST /api/fish-brain/memory/{save,correct}` | POST | 保存与纠错（来源+当前版本+历史同事务） |
 
 - 存储：原生 `node:sqlite`，每空间一个 `memory.sqlite3`，WAL 事务；
-  数据根由宿主绑定提供，模块路径内不写死任何本机绝对路径。
+  当前仅项目空间，布局 `<dataRoot>/spaces/<spaceKey>/memory.sqlite3`（未实现平台/账号分层目录绑定）。
+  数据根由宿主通过 `config.memory.dataRoot` 显式声明，模块路径内不写死任何本机绝对路径。
 - 契约：`memory-core-v1`。来源身份 `sourceId` + 内容哈希 `sha256`；同源同内容幂等复用，
   同源不同内容返回 `SOURCE_CONTENT_CONFLICT` 不静默丢弃；纠错用 `expectedRevision`
   乐观并发，追加不可变历史后再更新当前指针，`memoryId` 不随纠错变化、旧版本与来源不消失。
-- 信任边界：`spaceId` 只是目标标识。浏览器自报的 `sessionId`/`role`/`userId` **不会提权**；
-  唯一可信入口是宿主的 `config.resolveTrustedCaller(request)`。无映射时数据路由返回
-  `SPACE_UNBOUND`，空结果不扩大范围。本模块不自动给 fish/standard/Worker 注入私人记忆工具。
+- 信任边界：`spaceId` 只是目标标识。浏览器自报的 `sessionId`/`role`/`userId` **不会提权**。
+  默认可信门是 DSH rc.5 宿主 exact route 已强制的 `owner` 准入（适配器在没有自定义
+  `config.resolveTrustedCaller` 时信任该门）；`config.resolveTrustedCaller(request)` 是宿主可选的
+  收窄钩子，并非声明式启用的必需项，不要求把 JS 函数写进配置。无可信上下文/未绑定空间时数据路由
+  返回 `SPACE_UNBOUND`，空结果不扩大范围。本模块不自动给 fish/standard/Worker 注入私人记忆工具；
+  当前未适配多 owner 部署或平台账号映射。
+- 声明式启用示意（默认关闭，需目标 Node 内置 `node:sqlite`；真实宿主支持仅限已验证的 DSH rc.5 /
+  Node v24.21.0 环境）：在插件 config 中给出 `memory: { enabled: true, dataRoot: "<已审核数据根>" }`
+  即启用；`dataRoot` 缺省或 `enabled` 非 true 时保持关闭、不加载 `node:sqlite`。
 - 隔离：旧 5 份只读文档与 `fish_memory_search` 保持原来源，不默认混查、不迁移、
   不把空间正文灌进全局投影；页面不新增第三个顶部标签或宿主平级菜单。
 - 导出：`fish-brain-ui/memory/{core,provider,service,adapter}`。core/provider 不依赖 DSH/浏览器，
