@@ -90,7 +90,8 @@ fish-brain-suite 的「鱼的脑」只读前端模块（前端工作块 8D 正�
   当前未适配多 owner 部署或平台账号映射。
 - 声明式启用示意（默认关闭，需目标 Node 内置 `node:sqlite`；真实宿主支持仅限已验证的 DSH rc.5 /
   Node v24.21.0 环境）：在插件 config 中给出 `memory: { enabled: true, dataRoot: "<已审核数据根>" }`
-  即启用；`dataRoot` 缺省或 `enabled` 非 true 时保持关闭、不加载 `node:sqlite`。
+  即启用；仅当 `enabled` 非 true 时默认关闭、不加载 `node:sqlite`。启用（`enabled: true`）时必须提供有效
+  `dataRoot`：缺失或无效会导致数据请求初始化失败，不回退到任何默认目录。
 - 隔离：旧 5 份只读文档与 `fish_memory_search` 保持原来源，不默认混查、不迁移、
   不把空间正文灌进全局投影；页面不新增第三个顶部标签或宿主平级菜单。
 - 导出：`fish-brain-ui/memory/{core,provider,service,adapter}`。core/provider 不依赖 DSH/浏览器，
