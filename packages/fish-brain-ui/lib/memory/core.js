@@ -7,10 +7,17 @@ export const CONTRACT_VERSION = 'memory-core-v1'
 export const SOURCE_KINDS = Object.freeze(['user_stated', 'system_extracted', 'model_inferred'])
 export const RETENTION = Object.freeze(['normal', 'pinned'])
 export const MEMORY_STATUS = Object.freeze(['active', 'archived'])
+export const CALLER_SCOPES = Object.freeze(['management', 'space-view', 'session'])
+export const SOURCE_VERIFICATIONS = Object.freeze(['host', 'manual', 'unknown'])
+export const BINDING_STATUS = Object.freeze(['active', 'unbound'])
 
 export const ERROR_CODES = Object.freeze({
   SPACE_UNBOUND: 'SPACE_UNBOUND',
   SPACE_NOT_FOUND: 'SPACE_NOT_FOUND',
+  SPACE_VIEW_READONLY: 'SPACE_VIEW_READONLY',
+  SESSION_NOT_FOUND: 'SESSION_NOT_FOUND',
+  SESSION_UNBOUND: 'SESSION_UNBOUND',
+  SESSION_QUERY_UNAVAILABLE: 'SESSION_QUERY_UNAVAILABLE',
   MEMORY_NOT_FOUND: 'MEMORY_NOT_FOUND',
   SOURCE_NOT_FOUND: 'SOURCE_NOT_FOUND',
   REVISION_CONFLICT: 'REVISION_CONFLICT',
@@ -50,6 +57,12 @@ export function stableKey(namespace, value) {
 
 export function generatedId(prefix) {
   return `${prefix}-${randomUUID()}`
+}
+
+export function normalizeScope(scope) {
+  const value = scope === undefined || scope === null || scope === '' ? 'management' : scope
+  if (!CALLER_SCOPES.includes(value)) fail(ERROR_CODES.INVALID_ARGUMENT, `invalid caller scope: ${value}`)
+  return value
 }
 
 // A space reference is a target identifier, never an authorization credential.
@@ -96,19 +109,86 @@ function nonEmpty(value, label) {
   return value
 }
 
+function normalizeVerification(value) {
+  const verification = value || 'unknown'
+  if (!SOURCE_VERIFICATIONS.includes(verification)) fail(ERROR_CODES.INVALID_ARGUMENT, `invalid source verification: ${verification}`)
+  return verification
+}
+
+// Session identity is id + creation time. A fork has a new id, and replayed
+// headers with a different createdAt must not inherit the old binding/source.
+export function sessionIdentity(sessionId, createdAt) {
+  if (!sessionId || typeof sessionId !== 'string') fail(ERROR_CODES.INVALID_ARGUMENT, 'sessionId required')
+  if (!createdAt || typeof createdAt !== 'string') fail(ERROR_CODES.INVALID_ARGUMENT, 'sessionCreatedAt required')
+  const parsed = Date.parse(createdAt)
+  if (!Number.isFinite(parsed)) fail(ERROR_CODES.INVALID_ARGUMENT, 'sessionCreatedAt must be an ISO timestamp')
+  return Object.freeze({
+    sessionId,
+    sessionCreatedAt: createdAt,
+    sessionKey: stableKey('session-identity', `${sessionId}\u0000${createdAt}`)
+  })
+}
+
+export function normalizeSourceRef(input, options = {}) {
+  if (input === undefined || input === null) return null
+  if (typeof input !== 'object') fail(ERROR_CODES.INVALID_ARGUMENT, 'sourceRef must be an object')
+  const sessionId = input.sessionId ? String(input.sessionId) : null
+  const sessionCreatedAt = input.sessionCreatedAt ? String(input.sessionCreatedAt) : null
+  const messageId = input.messageId ? String(input.messageId) : null
+  const eventSeq = Number.isSafeInteger(input.eventSeq) ? input.eventSeq : null
+  const sessionKey = sessionId && sessionCreatedAt ? sessionIdentity(sessionId, sessionCreatedAt).sessionKey : null
+  const claimedVerification = normalizeVerification(input.verification)
+  // A browser-supplied "host" claim never becomes host evidence. Only the
+  // adapter's server-resolved sourceRef is accepted as host verification.
+  const verification = options.trustedSourceRef
+    ? 'host'
+    : claimedVerification === 'host' ? 'unknown' : claimedVerification
+  return Object.freeze({
+    sessionId,
+    sessionCreatedAt,
+    sessionKey,
+    eventSeq,
+    messageId,
+    role: input.role ? String(input.role) : null,
+    eventTime: input.eventTime || null,
+    capturedAt: input.capturedAt || new Date().toISOString(),
+    verification,
+    claimedVerification: claimedVerification === 'host' && verification !== 'host' ? 'host' : null
+  })
+}
+
+export function validateSourceEvidence(kind, sourceRef) {
+  if (!sourceRef) return
+  if (sourceRef.role && sourceRef.role !== 'user' && kind === 'user_stated') {
+    fail(ERROR_CODES.INVALID_ARGUMENT, 'non-user message cannot be upgraded to a user statement', {
+      role: sourceRef.role,
+      verification: sourceRef.verification
+    })
+  }
+  if (sourceRef.verification === 'host' && (!sourceRef.sessionId || !sourceRef.sessionCreatedAt)) {
+    fail(ERROR_CODES.INVALID_ARGUMENT, 'host sourceRef requires session identity')
+  }
+}
+
 // Compute a source identity. An external stable message id (with its namespace)
 // is honoured; otherwise an id is generated. The content hash is always derived
-// from source text, never from a caller-supplied claim.
-export function computeSourceIdentity(input) {
+// from source text, never from a caller-supplied claim. When a session sourceRef
+// is present, the session identity hash is part of the namespace so two forks
+// using the same messageId never share a sourceId.
+export function computeSourceIdentity(input, options = {}) {
   if (!input || typeof input !== 'object') fail(ERROR_CODES.INVALID_ARGUMENT, 'source input required')
   const text = nonEmpty(input.text, 'source text')
   const kind = validateSourceKind(input.kind)
   const contentHash = sha256Hex(text)
-  const externalId = input.externalMessageId ? String(input.externalMessageId) : null
-  const sourceNamespace = input.sourceNamespace ? String(input.sourceNamespace) : 'local'
-  const sourceId = externalId
-    ? `${sourceNamespace}:${externalId}`
-    : generatedId('src')
+  const sourceRef = normalizeSourceRef(input.sourceRef || null, options)
+  validateSourceEvidence(kind, sourceRef)
+  const externalId = input.externalMessageId ? String(input.externalMessageId)
+    : sourceRef && sourceRef.messageId ? sourceRef.messageId : null
+  const baseNamespace = input.sourceNamespace ? String(input.sourceNamespace) : 'local'
+  const sourceNamespace = sourceRef && sourceRef.sessionKey
+    ? `${baseNamespace}:${sourceRef.sessionKey}`
+    : baseNamespace
+  const sourceId = externalId ? `${sourceNamespace}:${externalId}` : generatedId('src')
   return Object.freeze({
     sourceId,
     sourceNamespace,
@@ -118,8 +198,9 @@ export function computeSourceIdentity(input) {
     claimedAuthor: input.claimedAuthor ? String(input.claimedAuthor) : null,
     text,
     contentHash,
-    eventTime: input.eventTime || null,
-    capturedAt: input.capturedAt || new Date().toISOString()
+    eventTime: (sourceRef && sourceRef.eventTime) || input.eventTime || null,
+    capturedAt: input.capturedAt || new Date().toISOString(),
+    sourceRef
   })
 }
 
@@ -149,12 +230,81 @@ export function nextRevision(currentRevision) {
   return currentRevision + 1
 }
 
+export function assertRegistryRevision(expectedRevision, currentRevision) {
+  if (!Number.isInteger(expectedRevision) || expectedRevision < 0) {
+    fail(ERROR_CODES.INVALID_ARGUMENT, 'expectedRevision must be a non-negative integer')
+  }
+  if (expectedRevision !== currentRevision) {
+    fail(ERROR_CODES.REVISION_CONFLICT, `expected registry revision ${expectedRevision} but current is ${currentRevision}`, {
+      expectedRevision,
+      currentRevision
+    })
+  }
+}
+
+export function assertSpaceWritable(space) {
+  if (!space) fail(ERROR_CODES.SPACE_NOT_FOUND, 'space not found')
+  if (space.status === 'archived' || space.archivedAt) {
+    fail(ERROR_CODES.SPACE_UNBOUND, 'space is archived', { spaceId: space.spaceId })
+  }
+}
+
+export function normalizeTopicLabel(value) {
+  if (typeof value !== 'string') fail(ERROR_CODES.INVALID_ARGUMENT, 'topic label must be a string')
+  const label = value.trim().replace(/^#+/, '').replace(/\s+/g, ' ').toLocaleLowerCase()
+  if (!label) fail(ERROR_CODES.INVALID_ARGUMENT, 'topic label required')
+  return label
+}
+
+export function normalizeTopics(values) {
+  if (values === undefined || values === null) return []
+  if (!Array.isArray(values)) fail(ERROR_CODES.INVALID_ARGUMENT, 'topics must be an array')
+  const out = []
+  const seen = new Set()
+  for (const value of values) {
+    const label = normalizeTopicLabel(value)
+    if (seen.has(label)) continue
+    seen.add(label)
+    out.push(label)
+  }
+  return out
+}
+
+export function normalizePersonRef(input, options = {}) {
+  if (typeof input === 'string') {
+    const displayName = input.trim()
+    if (!displayName) fail(ERROR_CODES.INVALID_ARGUMENT, 'person displayName required')
+    return Object.freeze({
+      personId: options.personId || generatedId('person'),
+      displayName,
+      aliases: [],
+      providedId: Boolean(options.personId)
+    })
+  }
+  if (!input || typeof input !== 'object') fail(ERROR_CODES.INVALID_ARGUMENT, 'personRef must be a string or object')
+  const displayName = String(input.displayName || input.name || '').trim()
+  if (!displayName) fail(ERROR_CODES.INVALID_ARGUMENT, 'person displayName required')
+  const personId = input.personId ? String(input.personId) : generatedId('person')
+  const aliases = Array.isArray(input.aliases)
+    ? input.aliases.map((alias) => String(alias).trim()).filter(Boolean)
+    : []
+  return Object.freeze({ personId, displayName, aliases, providedId: Boolean(input.personId) })
+}
+
+export function normalizePersonRefs(values) {
+  if (values === undefined || values === null) return []
+  if (!Array.isArray(values)) fail(ERROR_CODES.INVALID_ARGUMENT, 'peopleRefs must be an array')
+  return values.map((value) => normalizePersonRef(value))
+}
+
 // Build the memory record that is stored as the current pointer.
 export function buildMemoryRecord(input, sourceIdentity, revision) {
   if (!input || typeof input !== 'object') fail(ERROR_CODES.INVALID_ARGUMENT, 'memory input required')
   const title = nonEmpty(input.title, 'title')
   const body = input.body !== undefined ? String(input.body) : sourceIdentity.text
   const { retention, participateInAnswers } = validateRetention(input.retention, input.participateInAnswers)
+  const peopleRefs = input.peopleRefs || []
+  const topicRefs = input.topicRefs || []
   return Object.freeze({
     memoryId: input.memoryId || generatedId('mem'),
     revision,
@@ -163,8 +313,10 @@ export function buildMemoryRecord(input, sourceIdentity, revision) {
     contentType: input.contentType || 'text/plain',
     sourceKind: sourceIdentity.kind,
     sourceId: sourceIdentity.sourceId,
-    people: Array.isArray(input.people) ? input.people.map(String) : [],
-    topics: Array.isArray(input.topics) ? input.topics.map(String) : [],
+    people: peopleRefs.length ? peopleRefs.map((ref) => ref.displayName) : (Array.isArray(input.people) ? input.people.map(String) : []),
+    peopleRefs,
+    topics: topicRefs.length ? topicRefs.map((ref) => ref.label) : (Array.isArray(input.topics) ? input.topics.map(String) : []),
+    topicRefs,
     status: input.status || 'active',
     retention,
     participateInAnswers,
@@ -184,7 +336,10 @@ export function buildHistoryEntry(memory, source, reason, operation) {
     contentHash: source.contentHash,
     operation: operation || 'create',
     reason: reason || '',
-    recordedAt: new Date().toISOString()
+    recordedAt: new Date().toISOString(),
+    peopleRefs: memory.peopleRefs || [],
+    topics: memory.topicRefs || (memory.topics || []).map((label) => ({ label })),
+    sourceRef: source.sourceRef || null
   })
 }
 
@@ -210,6 +365,40 @@ export function filterMemories(rows, filters = {}) {
       return Number.isFinite(t) && (now - t) <= span
     })
   }
+  if (filters.personIds && filters.personIds.length) {
+    const ids = new Set(filters.personIds.map(String))
+    out = out.filter((row) => (row.memory.peopleRefs || []).some((ref) => ids.has(ref.personId)))
+  }
+  if (filters.topicIds && filters.topicIds.length) {
+    const ids = new Set(filters.topicIds.map(String))
+    out = out.filter((row) => (row.memory.topicRefs || []).some((ref) => ids.has(ref.topicId)))
+  }
+  if (filters.topics && filters.topics.length) {
+    const labels = new Set(filters.topics.map(normalizeTopicLabel))
+    out = out.filter((row) => (row.memory.topics || []).some((label) => labels.has(normalizeTopicLabel(label))))
+  }
   if (filters.query) out = out.filter((row) => matchesMemory(row.memory, row.source, filters.query))
   return out
+}
+
+export function memoryFacets(rows) {
+  const people = new Map()
+  const topics = new Map()
+  for (const row of rows) {
+    for (const ref of row.memory.peopleRefs || []) {
+      const current = people.get(ref.personId) || { personId: ref.personId, displayName: ref.displayName, count: 0 }
+      current.count += 1
+      people.set(ref.personId, current)
+    }
+    for (const ref of row.memory.topicRefs || []) {
+      const key = ref.topicId || normalizeTopicLabel(ref.label || '')
+      const current = topics.get(key) || { topicId: ref.topicId || null, label: ref.label, count: 0 }
+      current.count += 1
+      topics.set(key, current)
+    }
+  }
+  return {
+    people: [...people.values()].sort((a, b) => b.count - a.count || a.displayName.localeCompare(b.displayName)),
+    topics: [...topics.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+  }
 }

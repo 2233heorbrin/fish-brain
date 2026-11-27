@@ -1,15 +1,20 @@
 // SQLite storage provider for the built-in local memory core.
 // node:sqlite is imported lazily: merely loading this module never opens a
 // database or requires the built-in module on hosts that lack it.
-import { mkdir, readFile, writeFile, readdir } from 'node:fs/promises'
+import { mkdir, readFile, writeFile, rename, access } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import {
-  CONTRACT_VERSION, ERROR_CODES, fail, normalizeSpaceRef, stableKey
+  CONTRACT_VERSION, ERROR_CODES, fail, normalizeSpaceRef, stableKey,
+  assertRegistryRevision, assertSpaceWritable, sessionIdentity
 } from './core.js'
 
 const REGISTRY_FILE = 'spaces.json'
 const SPACE_DIR = 'spaces'
 const DB_FILE = 'memory.sqlite3'
+
+const CORE_TABLES = ['sources', 'memories', 'history']
+const EXTENDED_TABLES = ['people', 'person_aliases', 'topics', 'memory_people', 'memory_topics', 'source_refs']
 
 function mapSqliteError(error, fallback) {
   const message = String(error?.message ?? error)
@@ -35,16 +40,30 @@ function ensureDataRoot(dataRoot) {
   return resolve(dataRoot)
 }
 
-// The registry holds only space metadata (no memory bodies). Memory bodies,
-// sources and revision history live exclusively in each space's SQLite file.
+function normalizeRegistry(input) {
+  const registry = input && typeof input === 'object' ? input : {}
+  const spaces = Array.isArray(registry.spaces) ? registry.spaces : []
+  return {
+    ...registry,
+    schema: registry.schema || CONTRACT_VERSION,
+    revision: Number.isSafeInteger(registry.revision) && registry.revision >= 0 ? registry.revision : 0,
+    spaces: spaces.map((space) => ({
+      ...space,
+      status: space.status || 'active',
+      bindings: Array.isArray(space.bindings) ? space.bindings : []
+    }))
+  }
+}
+
+// The registry holds only space metadata and session bindings (no memory bodies).
 async function readRegistry(dataRoot) {
   const path = join(dataRoot, REGISTRY_FILE)
   try {
     const parsed = JSON.parse(await readFile(path, 'utf8'))
     if (!parsed || !Array.isArray(parsed.spaces)) throw new Error('registry missing spaces')
-    return parsed
+    return normalizeRegistry(parsed)
   } catch (error) {
-    if (/ENOENT/i.test(String(error?.message ?? error))) return { schema: CONTRACT_VERSION, spaces: [] }
+    if (/ENOENT/i.test(String(error?.message ?? error))) return { schema: CONTRACT_VERSION, revision: 0, spaces: [] }
     fail(ERROR_CODES.STORAGE_CORRUPT, `registry unreadable: ${String(error?.message ?? error)}`)
   }
 }
@@ -54,7 +73,6 @@ async function writeRegistry(dataRoot, registry) {
   const path = join(dataRoot, REGISTRY_FILE)
   const tmp = `${path}.tmp`
   await writeFile(tmp, JSON.stringify(registry, null, 2), 'utf8')
-  const { rename } = await import('node:fs/promises')
   await rename(tmp, path)
 }
 
@@ -67,61 +85,139 @@ function parse(value) {
   try { return JSON.parse(value) } catch { return null }
 }
 
+const CORE_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS sources (
+    source_id TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    namespace TEXT,
+    external_id TEXT,
+    kind TEXT NOT NULL,
+    recorder TEXT,
+    claimed_author TEXT,
+    text TEXT NOT NULL,
+    event_time TEXT,
+    captured_at TEXT NOT NULL,
+    PRIMARY KEY (source_id, content_hash)
+  );
+  CREATE TABLE IF NOT EXISTS memories (
+    memory_id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    content_type TEXT,
+    source_kind TEXT,
+    source_id TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    people TEXT,
+    topics TEXT,
+    status TEXT,
+    retention TEXT,
+    participate INTEGER NOT NULL DEFAULT 0,
+    formed_at TEXT,
+    created_at TEXT,
+    updated_at TEXT
+  );
+  CREATE TABLE IF NOT EXISTS history (
+    memory_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    reason TEXT,
+    operation TEXT,
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (memory_id, revision)
+  );
+  CREATE INDEX IF NOT EXISTS idx_mem_source ON memories(source_id);
+  CREATE INDEX IF NOT EXISTS idx_hist_mem ON history(memory_id);
+`
+
+const EXTENDED_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS people (
+    space_id TEXT NOT NULL,
+    person_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (space_id, person_id)
+  );
+  CREATE TABLE IF NOT EXISTS person_aliases (
+    alias_id TEXT PRIMARY KEY,
+    space_id TEXT NOT NULL,
+    person_id TEXT NOT NULL,
+    alias TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS topics (
+    space_id TEXT NOT NULL,
+    topic_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (space_id, topic_id),
+    UNIQUE (space_id, label)
+  );
+  CREATE TABLE IF NOT EXISTS memory_people (
+    memory_id TEXT NOT NULL,
+    person_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    PRIMARY KEY (memory_id, person_id)
+  );
+  CREATE TABLE IF NOT EXISTS memory_topics (
+    memory_id TEXT NOT NULL,
+    topic_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    PRIMARY KEY (memory_id, topic_id)
+  );
+  CREATE TABLE IF NOT EXISTS source_refs (
+    source_id TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (source_id, content_hash)
+  );
+  CREATE INDEX IF NOT EXISTS idx_people_space ON people(space_id);
+  CREATE INDEX IF NOT EXISTS idx_topics_space ON topics(space_id);
+  CREATE INDEX IF NOT EXISTS idx_mem_people ON memory_people(person_id);
+  CREATE INDEX IF NOT EXISTS idx_mem_topics ON memory_topics(topic_id);
+`
+
+function tableNames(db) {
+  return db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row) => row.name)
+}
+
+function hasAllTables(names, tables) {
+  return tables.every((table) => names.includes(table))
+}
+
 class SpaceDb {
-  constructor({ DatabaseSync, dir }) {
+  constructor({ DatabaseSync, dir, createExtended }) {
     this.dir = dir
     this.db = new DatabaseSync(join(dir, DB_FILE))
     this.db.exec('PRAGMA journal_mode = WAL')
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS sources (
-        source_id TEXT NOT NULL,
-        content_hash TEXT NOT NULL,
-        namespace TEXT,
-        external_id TEXT,
-        kind TEXT NOT NULL,
-        recorder TEXT,
-        claimed_author TEXT,
-        text TEXT NOT NULL,
-        event_time TEXT,
-        captured_at TEXT NOT NULL,
-        PRIMARY KEY (source_id, content_hash)
-      );
-      CREATE TABLE IF NOT EXISTS memories (
-        memory_id TEXT PRIMARY KEY,
-        revision INTEGER NOT NULL,
-        title TEXT NOT NULL,
-        body TEXT NOT NULL,
-        content_type TEXT,
-        source_kind TEXT,
-        source_id TEXT NOT NULL,
-        source_hash TEXT NOT NULL,
-        people TEXT,
-        topics TEXT,
-        status TEXT,
-        retention TEXT,
-        participate INTEGER NOT NULL DEFAULT 0,
-        formed_at TEXT,
-        created_at TEXT,
-        updated_at TEXT
-      );
-      CREATE TABLE IF NOT EXISTS history (
-        memory_id TEXT NOT NULL,
-        revision INTEGER NOT NULL,
-        payload TEXT NOT NULL,
-        reason TEXT,
-        operation TEXT,
-        recorded_at TEXT NOT NULL,
-        PRIMARY KEY (memory_id, revision)
-      );
-      CREATE INDEX IF NOT EXISTS idx_mem_source ON memories(source_id);
-      CREATE INDEX IF NOT EXISTS idx_hist_mem ON history(memory_id);
-    `)
+    const names = tableNames(this.db)
+    this.extendedSchema = hasAllTables(names, EXTENDED_TABLES)
+    if (!hasAllTables(names, CORE_TABLES)) {
+      if (names.length) fail(ERROR_CODES.STORAGE_CORRUPT, 'existing database is not a memory-core v1 database')
+      this.db.exec(CORE_SCHEMA)
+      if (createExtended !== false) {
+        this.db.exec(EXTENDED_SCHEMA)
+        this.extendedSchema = hasAllTables(tableNames(this.db), EXTENDED_TABLES)
+      }
+    }
     this.tx = this.db.exec.bind(this.db)
+  }
+
+  assertExtended() {
+    if (!this.extendedSchema) fail(ERROR_CODES.CAPABILITY_DISABLED, 'extended memory schema is not installed; run an explicit upgrade')
   }
 
   getSource(sourceId, contentHash) {
     if (contentHash) return this.db.prepare('SELECT * FROM sources WHERE source_id=? AND content_hash=?').get(sourceId, contentHash)
     return this.db.prepare('SELECT * FROM sources WHERE source_id=? ORDER BY captured_at DESC LIMIT 1').get(sourceId)
+  }
+
+  getSourceRef(sourceId, contentHash) {
+    if (!this.extendedSchema) return null
+    const row = contentHash
+      ? this.db.prepare('SELECT payload FROM source_refs WHERE source_id=? AND content_hash=?').get(sourceId, contentHash)
+      : this.db.prepare('SELECT payload FROM source_refs WHERE source_id=? ORDER BY rowid DESC LIMIT 1').get(sourceId)
+    return row ? parse(row.payload) : null
   }
 
   getMemory(memoryId) {
@@ -144,6 +240,12 @@ class SpaceDb {
       identity.kind, identity.recorder, identity.claimedAuthor, identity.text, identity.eventTime, identity.capturedAt)
   }
 
+  insertSourceRef(identity) {
+    if (!this.extendedSchema || !identity.sourceRef) return
+    this.db.prepare(`INSERT OR REPLACE INTO source_refs (source_id,content_hash,payload) VALUES (?,?,?)`)
+      .run(identity.sourceId, identity.contentHash, json(identity.sourceRef))
+  }
+
   upsertCurrent(record, identity) {
     this.db.prepare(`INSERT INTO memories
       (memory_id,revision,title,body,content_type,source_kind,source_id,source_hash,people,topics,status,retention,participate,formed_at,created_at,updated_at)
@@ -161,6 +263,67 @@ class SpaceDb {
   insertHistory(entry) {
     this.db.prepare(`INSERT OR REPLACE INTO history (memory_id,revision,payload,reason,operation,recorded_at)
       VALUES (?,?,?,?,?,?)`).run(entry.memoryId, entry.revision, json(entry), entry.reason, entry.operation, entry.recordedAt)
+  }
+
+  getPerson(spaceId, personId) {
+    if (!this.extendedSchema) return null
+    return this.db.prepare('SELECT * FROM people WHERE space_id=? AND person_id=?').get(spaceId, personId) || null
+  }
+
+  upsertPerson(spaceId, ref) {
+    this.assertExtended()
+    const now = new Date().toISOString()
+    this.db.prepare(`INSERT INTO people (space_id,person_id,display_name,created_at,updated_at) VALUES (?,?,?,?,?)
+      ON CONFLICT(space_id,person_id) DO UPDATE SET display_name=excluded.display_name,updated_at=excluded.updated_at`)
+      .run(spaceId, ref.personId, ref.displayName, now, now)
+    for (const alias of ref.aliases || []) {
+      this.db.prepare(`INSERT OR IGNORE INTO person_aliases (alias_id,space_id,person_id,alias) VALUES (?,?,?,?)`)
+        .run(stableKey('person-alias', `${spaceId}\u0000${ref.personId}\u0000${alias}`), spaceId, ref.personId, alias)
+    }
+  }
+
+  listPeople(spaceId) {
+    if (!this.extendedSchema) return []
+    return this.db.prepare('SELECT person_id,display_name FROM people WHERE space_id=?').all(spaceId)
+  }
+
+  getTopicByLabel(spaceId, label) {
+    if (!this.extendedSchema) return null
+    return this.db.prepare('SELECT * FROM topics WHERE space_id=? AND label=?').get(spaceId, label) || null
+  }
+
+  upsertTopic(spaceId, ref) {
+    this.assertExtended()
+    this.db.prepare(`INSERT OR IGNORE INTO topics (space_id,topic_id,label,created_at) VALUES (?,?,?,?)`)
+      .run(spaceId, ref.topicId, ref.label, new Date().toISOString())
+  }
+
+  listTopics(spaceId) {
+    if (!this.extendedSchema) return []
+    return this.db.prepare('SELECT topic_id,label FROM topics WHERE space_id=?').all(spaceId)
+  }
+
+  upsertMemoryRefs(memoryId, peopleRefs, topicRefs) {
+    if (!this.extendedSchema) return
+    this.db.prepare('DELETE FROM memory_people WHERE memory_id=?').run(memoryId)
+    this.db.prepare('DELETE FROM memory_topics WHERE memory_id=?').run(memoryId)
+    for (const ref of peopleRefs || []) {
+      this.db.prepare(`INSERT OR REPLACE INTO memory_people (memory_id,person_id,display_name) VALUES (?,?,?)`)
+        .run(memoryId, ref.personId, ref.displayName)
+    }
+    for (const ref of topicRefs || []) {
+      this.db.prepare(`INSERT OR REPLACE INTO memory_topics (memory_id,topic_id,label) VALUES (?,?,?)`)
+        .run(memoryId, ref.topicId, ref.label)
+    }
+  }
+
+  memoryRefs(memoryId) {
+    if (!this.extendedSchema) return { peopleRefs: [], topicRefs: [] }
+    const peopleRefs = this.db.prepare('SELECT person_id,display_name FROM memory_people WHERE memory_id=? ORDER BY person_id').all(memoryId)
+      .map((row) => ({ personId: row.person_id, displayName: row.display_name }))
+    const topicRefs = this.db.prepare('SELECT topic_id,label FROM memory_topics WHERE memory_id=? ORDER BY label').all(memoryId)
+      .map((row) => ({ topicId: row.topic_id, label: row.label }))
+    return { peopleRefs, topicRefs }
   }
 
   // One SQLite transaction: source + current pointer + immutable history.
@@ -181,8 +344,10 @@ class SpaceDb {
   }
 }
 
-function rowToMemory(row) {
+function rowToMemory(row, refs = { peopleRefs: [], topicRefs: [] }) {
   if (!row) return null
+  const people = parse(row.people) || []
+  const topics = parse(row.topics) || []
   return {
     memoryId: row.memory_id,
     revision: row.revision,
@@ -192,8 +357,10 @@ function rowToMemory(row) {
     sourceKind: row.source_kind,
     sourceId: row.source_id,
     sourceHash: row.source_hash,
-    people: parse(row.people) || [],
-    topics: parse(row.topics) || [],
+    people,
+    peopleRefs: refs.peopleRefs,
+    topics,
+    topicRefs: refs.topicRefs.length ? refs.topicRefs : topics.map((label) => ({ label })),
     status: row.status,
     retention: row.retention,
     participateInAnswers: row.participate === 1,
@@ -203,7 +370,7 @@ function rowToMemory(row) {
   }
 }
 
-function rowToSource(row) {
+function rowToSource(row, sourceRef = null) {
   if (!row) return null
   return {
     sourceId: row.source_id,
@@ -215,75 +382,255 @@ function rowToSource(row) {
     claimedAuthor: row.claimed_author,
     text: row.text,
     eventTime: row.event_time,
-    capturedAt: row.captured_at
+    capturedAt: row.captured_at,
+    sourceRef
   }
+}
+
+function withTxApi(db) {
+  return {
+    getSource: (id, hash) => rowToSource(db.getSource(id, hash), db.getSourceRef(id, hash)),
+    getMemory: (id) => rowToMemory(db.getMemory(id), db.memoryRefs(id)),
+    listMemories: () => db.listMemories().map((row) => rowToMemory(row, db.memoryRefs(row.memory_id))),
+    getHistory: (id) => db.getHistory(id).map((row) => ({ ...parse(row.payload), reason: row.reason, operation: row.operation, recordedAt: row.recorded_at })),
+    insertSource: (identity) => db.insertSource(identity),
+    insertSourceRef: (identity) => db.insertSourceRef(identity),
+    upsertCurrent: (record, identity) => db.upsertCurrent(record, identity),
+    insertHistory: (entry) => db.insertHistory(entry),
+    getPerson: (spaceId, personId) => db.getPerson(spaceId, personId),
+    upsertPerson: (spaceId, ref) => db.upsertPerson(spaceId, ref),
+    listPeople: (spaceId) => db.listPeople(spaceId),
+    getTopicByLabel: (spaceId, label) => db.getTopicByLabel(spaceId, label),
+    upsertTopic: (spaceId, ref) => db.upsertTopic(spaceId, ref),
+    listTopics: (spaceId) => db.listTopics(spaceId),
+    upsertMemoryRefs: (memoryId, peopleRefs, topicRefs) => db.upsertMemoryRefs(memoryId, peopleRefs, topicRefs),
+    extendedSchema: db.extendedSchema
+  }
+}
+
+function bindingKey(input) {
+  return sessionIdentity(input.sessionId, input.sessionCreatedAt).sessionKey
 }
 
 export async function openProvider({ dataRoot, sqliteModule } = {}) {
   const root = ensureDataRoot(dataRoot)
   const mod = sqliteModule || await loadSqlite()
-  const registry = await readRegistry(root)
+  let registry = await readRegistry(root)
   const cache = new Map()
+  let registryQueue = Promise.resolve()
 
-  async function dbFor(spaceId, { create = false } = {}) {
+  async function dbFor(spaceId) {
     if (cache.has(spaceId)) return cache.get(spaceId)
     const meta = registry.spaces.find((space) => space.spaceId === spaceId)
-    if (!meta) {
-      if (!create) fail(ERROR_CODES.SPACE_NOT_FOUND, `space not found: ${spaceId}`)
-      return null
-    }
+    if (!meta) fail(ERROR_CODES.SPACE_NOT_FOUND, `space not found: ${spaceId}`)
     const dir = join(root, SPACE_DIR, meta.spaceKey)
     await mkdir(dir, { recursive: true })
-    const spaceDb = new SpaceDb({ DatabaseSync: mod.DatabaseSync, dir })
+    const exists = existsSync(join(dir, DB_FILE))
+    const spaceDb = new SpaceDb({ DatabaseSync: mod.DatabaseSync, dir, createExtended: !exists })
     cache.set(spaceId, spaceDb)
     return spaceDb
+  }
+
+  // All registry writes share one promise chain inside one process. Every
+  // caller must pass expectedRevision; a stale caller gets REVISION_CONFLICT.
+  function mutateRegistry(expectedRevision, mutator) {
+    const run = async () => {
+      const before = registry.revision
+      assertRegistryRevision(expectedRevision, before)
+      const draft = normalizeRegistry(structuredClone(registry))
+      const result = await mutator(draft)
+      draft.revision = before + 1
+      await writeRegistry(root, draft)
+      registry = draft
+      return { result, revision: registry.revision }
+    }
+    const next = registryQueue.then(run, run)
+    registryQueue = next.catch(() => {})
+    return next
   }
 
   async function createSpace(refInput, options = {}) {
     const ref = normalizeSpaceRef(refInput)
     const existing = registry.spaces.find((space) => space.spaceKey === ref.spaceKey)
     if (existing) return existing
-    // Ownership is recorded at creation and persisted with the space, so a
-    // reopen resolves the same owner without any external grant list.
     const ownerId = String(options.ownerId || 'owner')
-    const meta = { ...ref, spaceId: `sp-${ref.spaceKey}`, backendId: 'builtin-sqlite', ownerId, createdAt: new Date().toISOString() }
-    registry.spaces.push(meta)
-    await writeRegistry(root, registry)
+    const meta = {
+      ...ref,
+      spaceId: `sp-${ref.spaceKey}`,
+      backendId: 'builtin-sqlite',
+      ownerId,
+      status: 'active',
+      createdAt: new Date().toISOString(),
+      revision: 0,
+      bindings: []
+    }
+    await mutateRegistry(registry.revision, (draft) => { draft.spaces.push(meta) })
     return meta
   }
 
   function listSpaces() {
-    return registry.spaces.map((space) => ({ ...space }))
+    return registry.spaces.map((space) => structuredClone(space))
   }
 
   function getSpace(spaceId) {
-    return registry.spaces.find((space) => space.spaceId === spaceId) || null
+    const found = registry.spaces.find((space) => space.spaceId === spaceId)
+    return found ? structuredClone(found) : null
   }
 
-  // save() is the transactional writer. The caller (adapter) performs semantic
-  // decisions (idempotency / revision) via pure core helpers and passes an
-  // `apply(db)` callback executed inside one transaction.
+  function getRevision() {
+    return registry.revision
+  }
+
+  function getBinding(spaceId, sessionId, sessionCreatedAt) {
+    const space = getSpace(spaceId)
+    if (!space) return null
+    const key = bindingKey({ sessionId, sessionCreatedAt })
+    return space.bindings.find((binding) => binding.sessionKey === key) || null
+  }
+
+  function findBinding(sessionId, sessionCreatedAt) {
+    const key = bindingKey({ sessionId, sessionCreatedAt })
+    let fallback = null
+    for (const space of registry.spaces) {
+      for (const binding of space.bindings) {
+        if (binding.sessionKey !== key) continue
+        if (binding.status === 'active') {
+          return { spaceId: space.spaceId, binding: structuredClone(binding), space: structuredClone(space) }
+        }
+        if (!fallback) fallback = { spaceId: space.spaceId, binding: structuredClone(binding), space: structuredClone(space) }
+      }
+    }
+    return fallback
+  }
+
+  async function bindSessionSpace(input) {
+    const identity = sessionIdentity(input.sessionId, input.sessionCreatedAt)
+    const spaceId = String(input.spaceId || '')
+    const found = findBinding(input.sessionId, input.sessionCreatedAt)
+    if (found && found.spaceId !== spaceId) {
+      fail(ERROR_CODES.REVISION_CONFLICT, 'session already bound to another space; use rebind', {
+        currentSpaceId: found.spaceId,
+        requestedSpaceId: spaceId
+      })
+    }
+    return mutateRegistry(input.expectedRevision, (draft) => {
+      const space = draft.spaces.find((item) => item.spaceId === spaceId)
+      if (!space) fail(ERROR_CODES.SPACE_NOT_FOUND, 'space not found', { spaceId })
+      assertSpaceWritable(space)
+      const existing = space.bindings.find((binding) => binding.sessionKey === identity.sessionKey)
+      if (existing) {
+        if (existing.status === 'unbound') {
+          existing.status = 'active'
+          existing.boundAt = new Date().toISOString()
+          existing.unboundAt = null
+          existing.archivedAt = null
+        }
+        return { spaceId, binding: structuredClone(existing) }
+      }
+      const binding = {
+        bindingId: `bind-${identity.sessionKey}`,
+        sessionId: identity.sessionId,
+        sessionCreatedAt: identity.sessionCreatedAt,
+        sessionKey: identity.sessionKey,
+        spaceId,
+        status: 'active',
+        boundAt: new Date().toISOString(),
+        createdAt: input.createdAt || new Date().toISOString()
+      }
+      space.bindings.push(binding)
+      return { spaceId, binding: structuredClone(binding) }
+    })
+  }
+
+  async function rebindSessionSpace(input) {
+    const identity = sessionIdentity(input.sessionId, input.sessionCreatedAt)
+    const targetSpaceId = String(input.spaceId || '')
+    return mutateRegistry(input.expectedRevision, (draft) => {
+      const target = draft.spaces.find((item) => item.spaceId === targetSpaceId)
+      if (!target) fail(ERROR_CODES.SPACE_NOT_FOUND, 'space not found', { spaceId: targetSpaceId })
+      assertSpaceWritable(target)
+      let current = null
+      let currentSpace = null
+      for (const space of draft.spaces) {
+        const found = space.bindings.find((binding) => binding.sessionKey === identity.sessionKey && binding.status === 'active')
+        if (found) { current = found; currentSpace = space; break }
+      }
+      if (!current) fail(ERROR_CODES.SESSION_UNBOUND, 'session has no active binding')
+      if (input.expectedCreatedAt && current.createdAt !== input.expectedCreatedAt) {
+        fail(ERROR_CODES.REVISION_CONFLICT, 'binding createdAt is stale', {
+          expectedCreatedAt: input.expectedCreatedAt,
+          currentCreatedAt: current.createdAt
+        })
+      }
+      if (current.spaceId !== targetSpaceId) {
+        current.status = 'unbound'
+        current.unboundAt = new Date().toISOString()
+        const next = {
+          bindingId: `bind-${identity.sessionKey}-${draft.revision + 1}`,
+          sessionId: identity.sessionId,
+          sessionCreatedAt: identity.sessionCreatedAt,
+          sessionKey: identity.sessionKey,
+          spaceId: targetSpaceId,
+          status: 'active',
+          boundAt: new Date().toISOString(),
+          createdAt: new Date().toISOString()
+        }
+        target.bindings.push(next)
+        current = next
+      }
+      return { spaceId: targetSpaceId, binding: structuredClone(current) }
+    })
+  }
+
+  async function unbindSessionSpace(input) {
+    const identity = sessionIdentity(input.sessionId, input.sessionCreatedAt)
+    return mutateRegistry(input.expectedRevision, (draft) => {
+      let updated = null
+      for (const space of draft.spaces) {
+        for (const binding of space.bindings) {
+          if (binding.sessionKey !== identity.sessionKey || binding.status !== 'active') continue
+          if (input.expectedCreatedAt && binding.createdAt !== input.expectedCreatedAt) {
+            fail(ERROR_CODES.REVISION_CONFLICT, 'binding createdAt is stale', {
+              expectedCreatedAt: input.expectedCreatedAt,
+              currentCreatedAt: binding.createdAt
+            })
+          }
+          binding.status = 'unbound'
+          binding.unboundAt = new Date().toISOString()
+          updated = structuredClone(binding)
+        }
+      }
+      if (!updated) fail(ERROR_CODES.SESSION_UNBOUND, 'session has no active binding')
+      return { binding: updated }
+    })
+  }
+
+  async function archiveSpace(caller, spaceId) {
+    return mutateRegistry(caller.expectedRevision, (draft) => {
+      const space = draft.spaces.find((item) => item.spaceId === spaceId)
+      if (!space) fail(ERROR_CODES.SPACE_NOT_FOUND, 'space not found', { spaceId })
+      space.status = 'archived'
+      space.archivedAt = new Date().toISOString()
+      for (const binding of space.bindings) {
+        if (binding.status === 'active') {
+          binding.status = 'unbound'
+          binding.unboundAt = space.archivedAt
+          binding.archivedAt = space.archivedAt
+        }
+      }
+      return structuredClone(space)
+    })
+  }
+
   async function save(spaceId, apply) {
     if (typeof apply !== 'function') fail(ERROR_CODES.INVALID_ARGUMENT, 'apply function required')
     const db = await dbFor(spaceId)
-    return db.transaction(() => apply({
-      getSource: (id, hash) => rowToSource(db.getSource(id, hash)),
-      getMemory: (id) => rowToMemory(db.getMemory(id)),
-      listMemories: () => db.listMemories().map(rowToMemory),
-      insertSource: (identity) => db.insertSource(identity),
-      upsertCurrent: (record, identity) => db.upsertCurrent(record, identity),
-      insertHistory: (entry) => db.insertHistory(entry)
-    }))
+    return db.transaction(() => apply(withTxApi(db)))
   }
 
   async function read(spaceId, fn) {
     const db = await dbFor(spaceId)
-    return fn({
-      getSource: (id, hash) => rowToSource(db.getSource(id, hash)),
-      getMemory: (id) => rowToMemory(db.getMemory(id)),
-      listMemories: () => db.listMemories().map(rowToMemory),
-      getHistory: (id) => db.getHistory(id).map((row) => ({ ...parse(row.payload), reason: row.reason, operation: row.operation, recordedAt: row.recorded_at }))
-    })
+    return fn(withTxApi(db))
   }
 
   function close() {
@@ -291,7 +638,63 @@ export async function openProvider({ dataRoot, sqliteModule } = {}) {
     cache.clear()
   }
 
-  return Object.freeze({ dataRoot: root, createSpace, listSpaces, getSpace, save, read, close, contractVersion: CONTRACT_VERSION })
+  return Object.freeze({
+    dataRoot: root,
+    createSpace,
+    listSpaces,
+    getSpace,
+    getRevision,
+    getBinding,
+    findBinding,
+    bindSessionSpace,
+    rebindSessionSpace,
+    unbindSessionSpace,
+    archiveSpace,
+    save,
+    read,
+    close,
+    contractVersion: CONTRACT_VERSION
+  })
 }
 
-export const providerCapabilities = Object.freeze({ nodeSqlite: true, perSpaceDatabase: true, transactionalRevision: true, schemaVersion: CONTRACT_VERSION })
+// Explicit additive upgrade. Existing v1 tables are never altered; only new
+// tables/indexes are created. Safe to repeat. Intended for a temporary synthetic
+// v1 database in tests or a separately authorized migration, never auto-run.
+export async function upgradeSchema({ dataRoot, sqliteModule } = {}) {
+  const root = ensureDataRoot(dataRoot)
+  const mod = sqliteModule || await loadSqlite()
+  const registry = await readRegistry(root)
+  const created = []
+  for (const space of registry.spaces) {
+    const dir = join(root, SPACE_DIR, space.spaceKey)
+    if (!existsSync(join(dir, DB_FILE))) continue
+    const db = new mod.DatabaseSync(join(dir, DB_FILE))
+    try {
+      const names = tableNames(db)
+      if (hasAllTables(names, EXTENDED_TABLES)) continue
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        db.exec(EXTENDED_SCHEMA)
+        db.exec('COMMIT')
+      } catch (error) {
+        try { db.exec('ROLLBACK') } catch {}
+        throw error
+      }
+      created.push(space.spaceId)
+    } catch (error) {
+      mapSqliteError(error, ERROR_CODES.STORAGE_UNAVAILABLE)
+    } finally {
+      try { db.close() } catch {}
+    }
+  }
+  return { upgraded: created, extendedTables: EXTENDED_TABLES }
+}
+
+export const providerCapabilities = Object.freeze({
+  nodeSqlite: true,
+  perSpaceDatabase: true,
+  transactionalRevision: true,
+  schemaVersion: CONTRACT_VERSION,
+  extendedTables: EXTENDED_TABLES,
+  registryBindings: true
+})
