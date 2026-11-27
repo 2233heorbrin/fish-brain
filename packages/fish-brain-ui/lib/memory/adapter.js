@@ -411,7 +411,7 @@ export function applyMemoryApi(ctx, config = {}) {
 
   const extraRoutes = enabled ? {
     '/query': {
-      methods: ['GET', 'HEAD'],
+      methods: ['GET', 'HEAD', 'POST'],
       run: async (service, caller, query) => ({ ok: true, ...(await service.queryMemories({ caller, spaceId: query.spaceId, filters: query })) })
     },
     '/people': {
