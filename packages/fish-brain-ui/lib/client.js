@@ -38,6 +38,7 @@ window.__ModuleLoader__.load({
     const diag = { lastRoute: '', sessionEntries: 0, hasActions: false }
     let ctxRef = null
     let bridgeRef = { actions: null, sessionId: null }
+    const sessionSyncRef = { send: null } // workspace 挂载时登记会话同步函数
 
     /* 宿主把视图切换放在 conversation.session / conversation.session.header
        注册项的 inject(sessionId, actions) 里：
@@ -99,13 +100,33 @@ window.__ModuleLoader__.load({
 
     function FishBrainWorkspace(props) {
       const anchorRef = React.useRef(null)
+      const frameRef = React.useRef(null)
+      const sendRef = React.useRef(null)
+      const epochRef = React.useRef(0)
       const openView = props && props.openView
+      /* 会话 id 来自宿主注入的 props 或 ViewBridge 最新值；只用于消息校验与同步，
+         不作为浏览器侧的身份证明。 */
+      const sessionId = (props && props.sessionId) || bridgeRef.sessionId || null
+      const sessionIdRef = React.useRef(sessionId)
+      sessionIdRef.current = sessionId
 
       React.useEffect(() => {
         if (typeof openView === 'function') seat.openView = openView
         const onMessage = (event) => {
-          if (!event.data || event.data.type !== 'fish-brain:navigate') return
-          const target = event.data.view || 'chat'
+          /* iframe ↔ 父窗口握手：只接受同源且来自当前 iframe 的消息。 */
+          if (!event || event.origin !== window.location.origin) return
+          const frame = frameRef.current
+          if (!frame || event.source !== frame.contentWindow) return
+          const msg = event.data
+          if (!msg || typeof msg !== 'object') return
+          if (msg.type === 'fish-brain:session-ack') return
+          if (msg.type !== 'fish-brain:navigate') return
+          /* 携带旧会话 id 或旧纪元的迟到响应不得覆盖当前视图。 */
+          const msgSession = (msg.sessionId === undefined || msg.sessionId === null) ? null : String(msg.sessionId)
+          const expected = sessionIdRef.current ? String(sessionIdRef.current) : null
+          if (msgSession !== expected) return
+          if (msg.epoch !== undefined && Number(msg.epoch) < epochRef.current) return
+          const target = msg.view || 'chat'
           /* DSH 注入的 ownerProp：宿主自己的视图切换入口。
              实测 fish-main 运行时 conversation.session 的 store 未注入（diag
              sessionEntries:0/hasActions:false），openView/seat 两条链都会落空；
@@ -129,6 +150,7 @@ window.__ModuleLoader__.load({
         let raf = 0
         let last = ''
         let timers = []
+        let sendSession = null
 
         const apply = () => {
           raf = 0
@@ -175,6 +197,24 @@ window.__ModuleLoader__.load({
           frame.style.background = '#0A0C0E'
           frame.style.colorScheme = 'dark'
 
+          /* 精确 targetOrigin 回发当前会话；iframe 每次加载后也重新同步。 */
+          sendSession = () => {
+            const f = frameRef.current
+            if (!f || !f.contentWindow) return
+            epochRef.current += 1
+            try {
+              f.contentWindow.postMessage({
+                type: 'fish-brain:session',
+                sessionId: sessionIdRef.current,
+                epoch: epochRef.current
+              }, window.location.origin)
+            } catch (_) {}
+          }
+          sendRef.current = sendSession
+          sessionSyncRef.send = sendSession
+          frameRef.current = frame
+          frame.addEventListener('load', sendSession)
+
           layer.appendChild(frame)
           doc.body.appendChild(layer)
 
@@ -206,6 +246,10 @@ window.__ModuleLoader__.load({
           window.removeEventListener('message', onMessage)
           window.removeEventListener('resize', schedule)
           window.removeEventListener('scroll', schedule, true)
+          if (frame && typeof sendSession === 'function') frame.removeEventListener('load', sendSession)
+          if (sendRef.current === sendSession) sendRef.current = null
+          if (sessionSyncRef.send === sendSession) sessionSyncRef.send = null
+          frameRef.current = null
           timers.forEach((id) => window.clearTimeout(id))
           if (raf) {
             if (window.cancelAnimationFrame) window.cancelAnimationFrame(raf)
@@ -220,6 +264,11 @@ window.__ModuleLoader__.load({
           if (seat.openView === openView) seat.openView = null
         }
       }, [openView])
+
+      /* 会话切换时同步给 iframe；epoch 递增使旧会话的迟到响应失效。 */
+      React.useEffect(() => {
+        if (typeof sendRef.current === 'function') sendRef.current()
+      }, [sessionId])
 
       /* 槽位里只保留测量锚点：它给出视图标签栏下沿的真实 y 与内容区左边界 */
       return React.createElement('div', {
@@ -466,6 +515,11 @@ window.__ModuleLoader__.load({
       if (!latest.current) latest.current = bridgeRef
       latest.current.actions = props && props.actions
       latest.current.sessionId = props && props.sessionId
+
+      /* 会话 id 变化时同步给 iframe；迟到响应由 workspace 的 epoch 校验丢弃。 */
+      React.useEffect(() => {
+        if (typeof sessionSyncRef.send === 'function') sessionSyncRef.send()
+      }, [props && props.sessionId])
 
       React.useEffect(() => {
         const activate = (view) => {

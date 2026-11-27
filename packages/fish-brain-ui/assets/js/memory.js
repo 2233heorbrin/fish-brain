@@ -31,6 +31,13 @@
     time: 'all',
     kind: 'all',
     status: 'all',
+    person: 'all',  // 稳定 personId；'all' 表示不筛选
+    topic: 'all',   // 规范化主题标签；'all' 表示不筛选
+    people: [],     // /people 返回的空间内人物（{personId,displayName,count}）
+    topics: [],     // /topics 返回的空间内主题（{label,count}）
+    facets: { people: [], topics: [] },
+    sessionId: null, // 父窗口通过 postMessage 注入的当前会话 id
+    lastQueryVia: null, // post | get+fallback，验收探针可观察
     loadState: 'idle', // idle | loading | ok | empty | nomatch | error | conflict | unbound
     errorMessage: '',
     detailOpen: false,
@@ -38,6 +45,58 @@
     spaces: [],
     spaceId: null,
     spaceName: ''
+  }
+
+  // 统一带会话上下文的请求：宿主注入的 sessionId 只通过 HTTP 头传递；
+  // 浏览器里出现的身份字段一律不参与授权。
+  function memFetch(url, opts) {
+    var init = opts || {}
+    var headers = {}
+    if (init.headers) Object.keys(init.headers).forEach(function (k) { headers[k] = init.headers[k] })
+    if (S.sessionId) headers['x-dsh-session-id'] = S.sessionId
+    return fetch(url, Object.assign({}, init, { headers: headers }))
+  }
+
+  function normalizeTopic(value) {
+    return String(value || '').trim().replace(/^#+/, '').replace(/\s+/g, ' ').toLocaleLowerCase()
+  }
+
+  // 主路径按契约 POST /query（body 带 personIds/topics 数组，服务端精确筛选）。
+  // 当前 adapter 仅注册 GET /query 时回退为标量服务端筛选 + personId/topic 精确相等兜底；
+  // 兜底不是文本模糊匹配，只按稳定 ID / 规范化标签相等过滤。
+  async function queryRemote(body) {
+    try {
+      var resp = await memFetch(MEM_BASE + '/query', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+      })
+      if (resp.ok) {
+        var data = await resp.json()
+        if (data && data.ok === true) {
+          S.lastQueryVia = 'post'
+          return { data: data, via: 'post' }
+        }
+      }
+    } catch (_) { /* 回退到 GET */ }
+    var q = new URLSearchParams({ spaceId: body.spaceId })
+    if (body.query) q.set('query', body.query)
+    if (body.kind && body.kind !== 'all') q.set('kind', body.kind)
+    if (body.status && body.status !== 'all') q.set('status', body.status)
+    if (body.time && body.time !== 'all') q.set('time', body.time)
+    var r2 = await memFetch(MEM_BASE + '/query?' + q.toString(), { cache: 'no-store' })
+    var d2 = await r2.json()
+    if (!d2 || d2.ok !== true) throw new Error(d2 && d2.message ? d2.message : 'HTTP ' + r2.status)
+    var ids = body.personIds && body.personIds.length ? body.personIds.map(String) : null
+    var labels = body.topics && body.topics.length ? body.topics.map(normalizeTopic) : null
+    if (ids || labels) {
+      d2.items = (d2.items || []).filter(function (row) {
+        var m = row.memory || {}
+        if (ids && !(m.peopleRefs || []).some(function (ref) { return ids.indexOf(String(ref.personId)) !== -1 })) return false
+        if (labels && !(m.topics || []).some(function (label) { return labels.indexOf(normalizeTopic(label)) !== -1 })) return false
+        return true
+      })
+    }
+    S.lastQueryVia = 'get+fallback'
+    return { data: d2, via: 'get+fallback' }
   }
 
   function el(tag, cls, text) {
@@ -129,10 +188,14 @@
       b.textContent = '当前范围：' + (S.spaceName || '本地空间') + ' · 切换 ▾'
       if (search) { search.placeholder = '搜索本地空间记忆…'; search.setAttribute('aria-label', '搜索本地空间记忆') }
       if (badge) { badge.textContent = '本地核心 · 可写'; badge.classList.add('is-local') }
+      if ($('memPerson')) $('memPerson').disabled = false
+      if ($('memTopic')) $('memTopic').disabled = false
     } else {
       b.textContent = '当前范围：只读投影 · 切换 ▾'
       if (search) { search.placeholder = '搜索只读投影记忆…'; search.setAttribute('aria-label', '搜索只读投影记忆') }
       if (badge) { badge.textContent = '只读投影'; badge.classList.remove('is-local') }
+      if ($('memPerson')) $('memPerson').disabled = true
+      if ($('memTopic')) $('memTopic').disabled = true
     }
   }
 
@@ -192,31 +255,65 @@
     }
   }
 
+  // 人物/主题下拉来自真实 /people /topics：personId 是稳定标识，displayName 只用于显示；
+  // 同名不同人按不同 personId 保留为不同条目，不按名字合并。
+  async function loadRefOptions() {
+    var q = new URLSearchParams({ spaceId: S.spaceId })
+    var peopleData = { ok: false, people: [] }
+    var topicsData = { ok: false, topics: [] }
+    try { peopleData = await (await memFetch(MEM_BASE + '/people?' + q.toString(), { cache: 'no-store' })).json() } catch (_) {}
+    try { topicsData = await (await memFetch(MEM_BASE + '/topics?' + q.toString(), { cache: 'no-store' })).json() } catch (_) {}
+    var seen = {}
+    S.people = (peopleData.people || []).map(function (p) {
+      var id = String(p.personId || p.person_id || '')
+      return { personId: id, displayName: String(p.displayName || p.display_name || id), count: Number(p.count || 0) }
+    }).filter(function (p) {
+      if (!p.personId || seen[p.personId]) return false
+      seen[p.personId] = 1
+      return true
+    })
+    var topicSeen = {}
+    S.topics = (topicsData.topics || []).map(function (t) {
+      if (typeof t === 'string') return { label: String(t), count: 0 }
+      return { label: String(t.label || ''), count: Number(t.count || 0) }
+    }).filter(function (t) {
+      var key = normalizeTopic(t.label)
+      if (!t.label || topicSeen[key]) return false
+      topicSeen[key] = 1
+      return true
+    })
+    fillRefSelect($('memPerson'), S.people.map(function (p) {
+      return { value: p.personId, label: p.displayName, count: p.count }
+    }), '全部人物')
+    fillRefSelect($('memTopic'), S.topics.map(function (t) {
+      return { value: t.label, label: t.label, count: t.count }
+    }), '全部主题')
+    if ($('memPerson')) $('memPerson').value = S.person
+    if ($('memTopic')) $('memTopic').value = S.topic
+  }
+
   async function loadLocal() {
     if (!S.spaceId) { S.loadState = 'unbound'; renderAll(); return }
     S.loadState = 'loading'
     renderList()
     try {
-      var q = new URLSearchParams({ spaceId: S.spaceId })
-      if (S.query) q.set('query', S.query)
-      if (S.kind !== 'all') q.set('kind', S.kind)
-      if (S.status !== 'all') q.set('status', S.status)
-      if (S.time !== 'all') q.set('time', S.time)
-      var resp = await fetch(MEM_BASE + '/list?' + q.toString(), { cache: 'no-store' })
-      var data = await resp.json()
-      if (!data || data.ok !== true) {
-        if (data && data.code === 'SPACE_UNBOUND') S.loadState = 'unbound'
-        else S.loadState = 'error'
-        S.errorMessage = data && data.message ? data.message : 'HTTP ' + resp.status
-        renderAll()
-        return
-      }
+      var body = { spaceId: S.spaceId }
+      if (S.query) body.query = S.query
+      if (S.kind !== 'all') body.kind = S.kind
+      if (S.status !== 'all') body.status = S.status
+      if (S.time !== 'all') body.time = S.time
+      if (S.person !== 'all') body.personIds = [S.person]
+      if (S.topic !== 'all') body.topics = [S.topic]
+      var result = await queryRemote(body)
+      var data = result.data
       S.nodes = (data.items || []).map(localNode)
+      S.facets = data.facets || { people: [], topics: [] }
       S.binding = null
       var kinds = {}, statuses = {}
       S.nodes.forEach(function (n) { if (n.kind) kinds[n.kind] = 1; if (n.status) statuses[n.status] = 1 })
       fillSelect($('memKind'), Object.keys(kinds), '全部类型')
       fillSelect($('memStatus'), Object.keys(statuses), '全部状态')
+      await loadRefOptions()
       S.loadState = S.nodes.length ? 'ok' : 'empty'
     } catch (err) {
       S.loadState = 'error'
@@ -234,6 +331,18 @@
     })
   }
 
+  function fillRefSelect(sel, values, allLabel) {
+    if (!sel) return
+    clear(sel)
+    var first = el('option', '', allLabel); first.value = 'all'; sel.appendChild(first)
+    values.forEach(function (v) {
+      var o = el('option', '', v.label + (v.count ? '（' + v.count + '）' : ''))
+      o.value = v.value
+      sel.appendChild(o)
+    })
+    sel.disabled = false
+  }
+
   // ---------- 筛选 ----------
   function withinTime(iso, range) {
     if (range === 'all') return true
@@ -244,6 +353,9 @@
     return span ? (Date.now() - t) <= span && t <= Date.now() + 60000 : true
   }
   function visibleNodes() {
+    // 本地模式的筛选（含 personId/topic 精确筛选）由服务端 /query 执行；
+    // 前端只使用返回的 items，不再做文本匹配或重复过滤。
+    if (S.source === 'local') return S.nodes.slice()
     var q = S.query.trim().toLowerCase()
     return S.nodes.filter(function (n) {
       if (q && (firstLine(n.titleZh) + ' ' + (n.summaryZh || '')).toLowerCase().indexOf(q) === -1) return false
@@ -521,17 +633,31 @@
         { value: 'no', label: '否' }, { value: 'yes', label: '是' }
       ] })
       var ext = field(body, '来源消息标识（可选）', 'input', { placeholder: '稳定的外部标识，没有则留空' })
+      var personOpts = [{ value: 'all', label: '不关联人物' }].concat((S.people || []).map(function (p) {
+        return { value: p.personId, label: p.displayName }
+      }))
+      var personField = field(body, '关联人物（当前空间）', 'select', { options: personOpts })
+      var topicField = field(body, '主题标签（逗号分隔）', 'input', { placeholder: '例如：设计 评审, 架构' })
       var actions = el('div', 'd-actions')
       var save = el('button', 'd-btn', '保存')
       save.type = 'button'
       save.addEventListener('click', async function () {
         if (!title.value.trim() || (!text.value.trim() && !content.value.trim())) { toast('标题与正文/来源原文不能同时为空'); return }
+        var refs = []
+        var chosen = personField.value
+        if (chosen && chosen !== 'all') {
+          var matched = (S.people || []).filter(function (p) { return p.personId === chosen })[0]
+          refs = [{ personId: chosen, displayName: matched ? matched.displayName : chosen }]
+        }
+        var labels = topicField.value.split(/[,，]/).map(function (x) { return x.trim() }).filter(Boolean)
         var payload = {
           spaceId: S.spaceId,
           title: title.value.trim(),
           body: content.value.trim() || text.value.trim(),
           retention: retention.value,
           participateInAnswers: participate.value === 'yes',
+          peopleRefs: refs,
+          topics: labels,
           source: {
             text: text.value.trim() || content.value.trim(),
             kind: kind.value,
@@ -540,7 +666,7 @@
           }
         }
         try {
-          var resp = await fetch(MEM_BASE + '/save', {
+          var resp = await memFetch(MEM_BASE + '/save', {
             method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload)
           })
           var data = await resp.json()
@@ -565,20 +691,40 @@
       var reason = field(body, '纠错原因', 'input', { placeholder: '为什么要修改' })
       var text = field(body, '新来源原文', 'textarea', { placeholder: '可核实的新来源', rows: 3 })
       var content = field(body, '纠正后正文', 'textarea', { value: n._m ? n._m.body : n.summaryZh, rows: 4 })
+      var currentIds = ((n._m && n._m.peopleRefs) || []).map(function (r) {
+        return String(r && (r.personId || r.person_id) || r || '')
+      }).filter(Boolean)
+      var currentLabels = (n._m && n._m.topics) || []
+      var personOpts = [{ value: 'all', label: '不关联人物' }].concat((S.people || []).map(function (p) {
+        return { value: p.personId, label: p.displayName }
+      }))
+      var personField = field(body, '关联人物（当前空间）', 'select', {
+        options: personOpts, value: currentIds[0] || 'all'
+      })
+      var topicField = field(body, '主题标签（逗号分隔）', 'input', { value: currentLabels.join(', ') })
       var actions = el('div', 'd-actions')
       var save = el('button', 'd-btn', '确认纠错')
       save.type = 'button'
       save.addEventListener('click', async function () {
+        var refs = []
+        var chosen = personField.value
+        if (chosen && chosen !== 'all') {
+          var matched = (S.people || []).filter(function (p) { return p.personId === chosen })[0]
+          refs = [{ personId: chosen, displayName: matched ? matched.displayName : chosen }]
+        }
+        var labels = topicField.value.split(/[,，]/).map(function (x) { return x.trim() }).filter(Boolean)
         var payload = {
           spaceId: S.spaceId,
           memoryId: n.id,
           expectedRevision: n._m ? n._m.revision : 1,
           body: content.value.trim(),
           reason: reason.value.trim(),
+          peopleRefs: refs,
+          topics: labels,
           source: { text: text.value.trim() || content.value.trim(), kind: 'user_stated', sourceNamespace: 'ui-correction' }
         }
         try {
-          var resp = await fetch(MEM_BASE + '/correct', {
+          var resp = await memFetch(MEM_BASE + '/correct', {
             method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload)
           })
           var data = await resp.json()
@@ -782,8 +928,18 @@
   Array.prototype.forEach.call(app.querySelectorAll('.app-tab'), function (t) {
     t.addEventListener('click', function () { setView(t.getAttribute('data-view')) })
   })
+  // 父窗口会话标识与握手纪元：回发时携带，父窗口据此丢弃迟到响应。
+  var currentSessionId = null
+  var handshakeEpoch = 0
   $('memBack').addEventListener('click', function () {
-    try { window.parent && window.parent.postMessage({ type: 'fish-brain:navigate', view: 'chat' }, '*') } catch (_) {}
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({
+          type: 'fish-brain:navigate', view: 'chat',
+          sessionId: currentSessionId, epoch: handshakeEpoch
+        }, window.location.origin)
+      }
+    } catch (_) {}
   })
   $('memManage').addEventListener('click', openDrawer)
   $('memLoc').addEventListener('click', function () {
@@ -824,19 +980,67 @@
   $('memTime').addEventListener('change', function (e) { onFilter(e, 'time') })
   $('memKind').addEventListener('change', function (e) { onFilter(e, 'kind') })
   $('memStatus').addEventListener('change', function (e) { onFilter(e, 'status') })
+  $('memPerson').addEventListener('change', function (e) { onFilter(e, 'person') })
+  $('memTopic').addEventListener('change', function (e) { onFilter(e, 'topic') })
+
+  // ---------- iframe ↔ 父窗口握手 ----------
+  // 只接受同源且来自父窗口的消息；回发一律使用精确 targetOrigin。
+  // 会话切换时清掉旧视图上下文，旧会话的迟到响应不得覆盖当前视图。
+  function onParentMessage(event) {
+    try {
+      if (!event || event.origin !== window.location.origin) return
+      if (event.source !== window.parent) return
+      var msg = event.data
+      if (!msg || msg.type !== 'fish-brain:session') return
+      var nextSession = (msg.sessionId === undefined || msg.sessionId === null) ? null : String(msg.sessionId)
+      var nextEpoch = Number(msg.epoch || 0)
+      if (nextEpoch < handshakeEpoch) return
+      if (nextSession === currentSessionId && nextEpoch === handshakeEpoch) return
+      currentSessionId = nextSession
+      handshakeEpoch = nextEpoch
+      S.sessionId = nextSession
+      S.nodes = []
+      S.sel = null
+      S.loadState = 'idle'
+      S.errorMessage = ''
+      renderAll()
+      if (S.source === 'local' && S.spaceId) loadLocal()
+      try {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage({
+            type: 'fish-brain:session-ack', sessionId: currentSessionId, epoch: handshakeEpoch
+          }, window.location.origin)
+        }
+      } catch (_) {}
+    } catch (_) {}
+  }
+  if (window.addEventListener) window.addEventListener('message', onParentMessage)
+  function cleanupHandshake() {
+    if (window.removeEventListener) window.removeEventListener('message', onParentMessage)
+    if (searchTimer) clearTimeout(searchTimer)
+  }
+  if (window.addEventListener) window.addEventListener('pagehide', cleanupHandshake)
 
   // ---------- 验收探针 ----------
   try {
     window.__fishBrainMemory = {
       get state() {
-        return { view: S.view, source: S.source, loadState: S.loadState, sel: S.sel, query: S.query, time: S.time, kind: S.kind, status: S.status, count: S.nodes.length, memEnabled: S.memEnabled, spaceId: S.spaceId, spaces: S.spaces.length }
+        return { view: S.view, source: S.source, loadState: S.loadState, sel: S.sel, query: S.query,
+          time: S.time, kind: S.kind, status: S.status, person: S.person, topic: S.topic,
+          people: S.people.length, topics: S.topics.length, facets: S.facets,
+          sessionId: S.sessionId, lastQueryVia: S.lastQueryVia,
+          count: S.nodes.length, memEnabled: S.memEnabled, spaceId: S.spaceId, spaces: S.spaces.length }
       },
       nodes: function () { return S.nodes.map(function (n) { return { id: n.id, title: firstLine(n.titleZh), status: n.status, kind: n.kind } }) },
       visible: function () { return visibleNodes().map(function (n) { return n.id }) },
+      people: function () { return S.people.slice() },
+      topics: function () { return S.topics.slice() },
       select: select,
       setView: setView,
       chooseSource: chooseSource,
       reload: load,
+      openSaveForm: openSaveForm,
+      openCorrection: openCorrection,
       spaces: function () { return S.spaces.slice() }
     }
   } catch (_) {}
