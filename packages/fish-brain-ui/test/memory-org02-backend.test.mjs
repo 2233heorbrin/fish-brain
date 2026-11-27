@@ -1168,6 +1168,236 @@ test('[修复7] late-injected and withdrawn sessionQuery is resolved live', asyn
   }
 })
 
+// --- 收口1: 来源时间由服务端生成，浏览器时间降为 claimed ---------------------
+test('[收口1] host eventTime 取真实消息时间，capturedAt/verifiedAt 服务端生成，浏览器时间降为 claimed', async () => {
+  const root = await tempRoot('memorg02-col1-time-')
+  const REAL = 1795741201000
+  const FORGED = '1900-01-01T00:00:00Z'
+  const events = [{
+    seq: 1, type: 'user/message', time: REAL,
+    data: { message: { id: 'm-real', role: 'user', content: [{ type: 'text', text: '周五发布' }] } }
+  }]
+  const query = syntheticQuery([syntheticSession({ header: { id: 'time-session' }, events })])
+  const host = makeHost({ config: { enabled: true, dataRoot: root, sessionQuery: query } })
+  try {
+    const created = await host.call('/spaces/create', {
+      method: 'POST', body: { ref: { category: 'project', projectKey: 'col1-time', displayName: 'time' } }
+    })
+    assert.equal(created.status, 200)
+    const spaceId = created.json.space.spaceId
+    const bound = await host.call('/bind', {
+      method: 'POST',
+      body: { spaceId, sessionId: 'time-session', sessionCreatedAt: T1, createdAt: T1, expectedRevision: 1 }
+    })
+    assert.equal(bound.status, 200, JSON.stringify(bound.json))
+
+    const before = Date.now()
+    const saved = await host.call('/session/save', {
+      method: 'POST',
+      body: {
+        spaceId, title: '时间', body: '周五发布',
+        source: {
+          text: '周五发布', kind: 'system_extracted', sourceNamespace: 'col1', externalMessageId: 'm-real',
+          eventTime: FORGED, capturedAt: FORGED, verifiedAt: FORGED,
+          sourceRef: {
+            verification: 'host', sessionId: 'time-session', sessionCreatedAt: T1,
+            eventSeq: 1, messageId: 'm-real', role: 'user',
+            eventTime: FORGED, capturedAt: FORGED, verifiedAt: FORGED
+          }
+        }
+      },
+      query: { sessionId: 'time-session' }
+    })
+    assert.equal(saved.status, 200, JSON.stringify(saved.json))
+    const detail = await host.call('/session/detail', {
+      query: { spaceId, sessionId: 'time-session', memoryId: saved.json.memory.memoryId }
+    })
+    assert.equal(detail.status, 200, JSON.stringify(detail.json))
+    const src = detail.json.source
+    assert.equal(src.sourceRef.verification, 'host')
+    assert.equal(String(src.eventTime), String(REAL), 'source eventTime must be the real host message time')
+    assert.equal(String(src.sourceRef.eventTime), String(REAL), 'sourceRef eventTime must be the real host message time')
+    assert.notEqual(src.sourceRef.eventTime, FORGED)
+    assert.notEqual(src.sourceRef.capturedAt, FORGED)
+    assert.notEqual(src.sourceRef.verifiedAt, FORGED)
+    assert.equal(src.sourceRef.claimedEventTime, FORGED, 'browser-supplied time retained as claim only')
+    const cap = Date.parse(src.sourceRef.capturedAt)
+    assert.ok(cap >= before - 2000 && cap <= Date.now() + 2000, 'capturedAt must be a server timestamp')
+    const ver = Date.parse(src.sourceRef.verifiedAt)
+    assert.ok(ver >= before - 2000 && ver <= Date.now() + 2000, 'verifiedAt must be a server timestamp')
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+})
+
+// --- 收口1b: 浏览器声称的 host 时间不得顶替未知事件时间 ----------------------
+test('[收口1b] browser-supplied host time never becomes a verified event time', async () => {
+  const FORGED = '1900-01-01T00:00:00Z'
+  const forged = computeSourceIdentity({
+    text: '伪造', kind: 'user_stated', sourceNamespace: 't',
+    sourceRef: {
+      verification: 'host', sessionId: 's', sessionCreatedAt: T1, role: 'user',
+      eventTime: FORGED, capturedAt: FORGED, verifiedAt: FORGED
+    }
+  })
+  assert.equal(forged.sourceRef.verification, 'unknown')
+  assert.equal(forged.sourceRef.claimedVerification, 'host')
+  assert.equal(forged.sourceRef.eventTime, null, 'untrusted path never stores a verified event time')
+  assert.equal(forged.eventTime, null)
+  assert.equal(forged.sourceRef.claimedEventTime, FORGED)
+  assert.notEqual(forged.sourceRef.capturedAt, FORGED)
+  assert.equal(forged.sourceRef.verifiedAt, null)
+})
+
+// --- 收口1c: 原文摘录严格一致，空格有语义 -----------------------------------
+test('[收口1c] host excerpt must match strictly; stripping whitespace is rejected', async () => {
+  const root = await tempRoot('memorg02-col1-excerpt-')
+  const events = [
+    {
+      seq: 1, type: 'user/message', time: 1001,
+      data: { message: { id: 'm-spaced', role: 'user', content: [{ type: 'text', text: 'a b 测试' }] } }
+    }
+  ]
+  const query = syntheticQuery([syntheticSession({ header: { id: 'excerpt-session' }, events })])
+  const host = makeHost({ config: { enabled: true, dataRoot: root, sessionQuery: query } })
+  try {
+    const created = await host.call('/spaces/create', {
+      method: 'POST', body: { ref: { category: 'project', projectKey: 'col1-excerpt', displayName: 'excerpt' } }
+    })
+    const spaceId = created.json.space.spaceId
+    const bound = await host.call('/bind', {
+      method: 'POST',
+      body: { spaceId, sessionId: 'excerpt-session', sessionCreatedAt: T1, createdAt: T1, expectedRevision: 1 }
+    })
+    assert.equal(bound.status, 200, JSON.stringify(bound.json))
+
+    const build = (text) => ({
+      spaceId, title: '摘录', body: text,
+      source: {
+        text, kind: 'system_extracted', sourceNamespace: 'col1', externalMessageId: 'm-spaced',
+        sourceRef: {
+          verification: 'host', sessionId: 'excerpt-session', sessionCreatedAt: T1,
+          eventSeq: 1, messageId: 'm-spaced', role: 'user'
+        }
+      }
+    })
+    const squeezed = await host.call('/session/save', {
+      method: 'POST', body: build('ab测试'), query: { sessionId: 'excerpt-session' }
+    })
+    assert.equal(squeezed.status, 400, JSON.stringify(squeezed.json))
+    assert.equal(squeezed.json.code, ERROR_CODES.SOURCE_VERIFICATION_FAILED)
+
+    const exact = await host.call('/session/save', {
+      method: 'POST', body: build('a b 测试'), query: { sessionId: 'excerpt-session' }
+    })
+    assert.equal(exact.status, 200, JSON.stringify(exact.json))
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+})
+
+// --- 收口2: 有界消息预览，仅宿主真实能力内 ----------------------------------
+function previewQuery(events) {
+  const session = syntheticSession({ header: { id: 'preview-session' }, events })
+  const query = syntheticQuery([session])
+  query.listEvents = async (sessionId) => events.map((event) => ({
+    sessionId, seq: event.seq, type: event.type, time: event.time, surface: 'current'
+  }))
+  query.readEvent = async ({ sessionId, seq, before, after }) => {
+    const idx = events.findIndex((event) => event.seq === seq)
+    if (idx < 0) return null
+    const target = events[idx]
+    const start = Math.max(0, idx - (before || 0))
+    const end = Math.min(events.length, idx + (after || 0) + 1)
+    return {
+      session: session.header, target,
+      events: events.slice(start, end),
+      startSeq: events[start].seq, endSeq: events[end - 1].seq
+    }
+  }
+  return query
+}
+
+test('[收口2] /session/messages returns bounded message preview with cursor', async () => {
+  const root = await tempRoot('memorg02-col2-preview-')
+  const events = [
+    { seq: 1, type: 'user/message', time: 1001, data: { message: { id: 'p1', role: 'user', content: [{ type: 'text', text: '消息一' }] } } },
+    { seq: 2, type: 'tool/call', time: 1002, data: { tool: 'noop' } },
+    { seq: 3, type: 'assistant/message', time: 1003, data: { message: { id: 'p3', role: 'assistant', content: [{ type: 'text', text: '消息三' }] } } },
+    { seq: 4, type: 'user/message', time: 1004, data: { message: { id: 'p4', role: 'user', content: [{ type: 'text', text: '消息四' }] } } }
+  ]
+  const query = previewQuery(events)
+  const host = makeHost({ config: { enabled: true, dataRoot: root, sessionQuery: query } })
+  try {
+    const caps = await host.call('/capabilities')
+    assert.equal(caps.status, 200)
+    assert.equal(caps.json.session.messagePreview, true)
+
+    const created = await host.call('/spaces/create', {
+      method: 'POST', body: { ref: { category: 'project', projectKey: 'col2-preview', displayName: 'preview' } }
+    })
+    const spaceId = created.json.space.spaceId
+    await host.call('/bind', {
+      method: 'POST',
+      body: { spaceId, sessionId: 'preview-session', sessionCreatedAt: T1, createdAt: T1, expectedRevision: 1 }
+    })
+
+    const page1 = await host.call('/session/messages', {
+      query: { sessionId: 'preview-session', limit: 2 }
+    })
+    assert.equal(page1.status, 200, JSON.stringify(page1.json))
+    assert.equal(page1.json.sessionId, 'preview-session')
+    assert.equal(page1.json.limit, 2)
+    assert.deepEqual(page1.json.messages.map((m) => m.seq), [4, 3], 'newest first, non-message events excluded')
+    assert.deepEqual(page1.json.messages.map((m) => m.messageId), ['p4', 'p3'])
+    assert.equal(page1.json.messages[0].role, 'user')
+    assert.equal(page1.json.messages[0].time, 1004)
+    assert.equal(page1.json.messages[0].excerpt, '消息四')
+    assert.equal(page1.json.hasMore, true)
+    assert.equal(page1.json.nextBeforeSeq, 3)
+
+    const page2 = await host.call('/session/messages', {
+      query: { sessionId: 'preview-session', limit: 2, beforeSeq: 3 }
+    })
+    assert.equal(page2.status, 200, JSON.stringify(page2.json))
+    assert.deepEqual(page2.json.messages.map((m) => m.seq), [1])
+    assert.equal(page2.json.hasMore, false)
+
+    const clamped = await host.call('/session/messages', {
+      query: { sessionId: 'preview-session', limit: 999 }
+    })
+    assert.equal(clamped.status, 200, JSON.stringify(clamped.json))
+    assert.equal(clamped.json.limit, 50, 'limit is clamped to the bounded maximum')
+
+    const badLimit = await host.call('/session/messages', {
+      query: { sessionId: 'preview-session', limit: 0 }
+    })
+    assert.equal(badLimit.status, 400)
+    assert.equal(badLimit.json.code, ERROR_CODES.INVALID_ARGUMENT)
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+})
+
+test('[收口2b] /session/messages unavailable when host lacks bounded read', async () => {
+  const root = await tempRoot('memorg02-col2b-')
+  const query = syntheticQuery() // only listSessions + readSession
+  const host = makeHost({ config: { enabled: true, dataRoot: root, sessionQuery: query } })
+  try {
+    const caps = await host.call('/capabilities')
+    assert.equal(caps.json.session.messagePreview, false)
+    const res = await host.call('/session/messages', { query: { sessionId: 'synthetic-session' } })
+    assert.equal(res.status, 400)
+    assert.equal(res.json.code, ERROR_CODES.SESSION_QUERY_UNAVAILABLE)
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+})
+
 // --- 修复8: /upgrade reports real data-root scope ----------------------------
 test('[修复8] /upgrade states data-root scope and upgraded spaceIds', async () => {
   const root = await tempRoot('memorg02-fix8-upgrade-')

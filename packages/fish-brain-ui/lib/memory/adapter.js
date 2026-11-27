@@ -247,8 +247,11 @@ function eventEvidence(event) {
   }
 }
 
+// Only normalize newline encodings (CRLF/CR -> LF). Whitespace, including
+// spaces between words, is semantic: stripping it would verify "a b" against
+// "ab". Host excerpts must match the real message text strictly.
 function normalizedText(value) {
-  return String(value ?? '').replace(/\s+/g, '').trim()
+  return String(value ?? '').replace(/\r\n?/g, '\n')
 }
 
 async function verifySessionSource(config, binding, session, sourceRef, claimedText) {
@@ -296,13 +299,20 @@ async function verifySessionSource(config, binding, session, sourceRef, claimedT
   if (!excerpt || !normalizedText(evidence.text).includes(excerpt)) {
     fail(ERROR_CODES.SOURCE_VERIFICATION_FAILED, 'claimed text is not an exact excerpt of the host event', { eventSeq: seq })
   }
+  // Build the verified reference from server-held evidence only. Never spread
+  // the browser-supplied sourceRef: its eventTime/capturedAt/verifiedAt are
+  // unverified claims. The event time is the real time of the host message;
+  // a browser claim is retained separately as claimedEventTime. Server-side
+  // timestamps (capturedAt/verifiedAt) are added by normalizeSourceRef.
   return {
-    ...sourceRef,
     verification: 'host',
+    sessionId: session.sessionId,
+    sessionCreatedAt: session.sessionCreatedAt,
     eventSeq: seq,
     messageId: evidence.messageId,
     role: evidence.role,
-    eventTime: sourceRef.eventTime ?? evidence.time ?? null
+    eventTime: evidence.time ?? null,
+    claimedEventTime: sourceRef.eventTime ? String(sourceRef.eventTime) : null
   }
 }
 
@@ -354,7 +364,12 @@ export function applyMemoryApi(ctx, config = {}) {
       session: {
         available: Boolean(binding.service),
         remoteAccess: Boolean(binding.remoteAccess),
-        contract: binding.service ? 'host-sessionQuery' : 'unavailable'
+        contract: binding.service ? 'host-sessionQuery' : 'unavailable',
+        messagePreview: Boolean(
+          binding.service
+          && typeof binding.service.listEvents === 'function'
+          && typeof binding.service.readEvent === 'function'
+        )
       },
       schemaUpgrade: {
         available: true,
@@ -495,6 +510,84 @@ export function applyMemoryApi(ctx, config = {}) {
     '/session/context': {
       methods: ['GET', 'HEAD'],
       run: async (service, caller) => ({ ok: true, session: caller.session || null })
+    },
+    // Bounded message preview for the host-authorized session. It reads only
+    // the selected session, never the platform-wide corpus, and returns a
+    // capped page of message excerpts for source selection. Browser input is
+    // coordinates only: it never grants access or becomes authority.
+    '/session/messages': {
+      methods: ['GET', 'HEAD'],
+      run: async (service, caller, query, request, binding) => {
+        if (!caller.trusted || scopeOf(caller) !== 'session') {
+          fail(ERROR_CODES.SESSION_UNBOUND, 'no trusted session caller')
+        }
+        const identity = caller.session
+        if (!identity || !identity.sessionId) {
+          fail(ERROR_CODES.SESSION_UNBOUND, 'no resolved host session')
+        }
+        const requestedId = query.sessionId || request.headers.get('x-dsh-session-id')
+        if (requestedId && requestedId !== identity.sessionId) {
+          fail(ERROR_CODES.SESSION_NOT_FOUND, 'requested session does not match the host-authorized session', {
+            sessionId: requestedId
+          })
+        }
+        if (!sessionAllowed(binding.remoteAccess, identity)) {
+          fail(ERROR_CODES.SESSION_NOT_FOUND, 'host remoteAccess denies this session', { sessionId: identity.sessionId })
+        }
+        const sq = binding.service
+        if (!sq || typeof sq.listEvents !== 'function' || typeof sq.readEvent !== 'function') {
+          fail(ERROR_CODES.SESSION_QUERY_UNAVAILABLE, 'host sessionQuery has no bounded message read capability')
+        }
+        const rawLimit = query.limit === undefined || query.limit === '' ? 20 : Number(query.limit)
+        if (!Number.isSafeInteger(rawLimit) || rawLimit < 1) {
+          fail(ERROR_CODES.INVALID_ARGUMENT, 'limit must be a positive integer')
+        }
+        const limit = Math.min(rawLimit, 50)
+        const rawBefore = query.beforeSeq === undefined || query.beforeSeq === '' ? null : Number(query.beforeSeq)
+        if (rawBefore !== null && (!Number.isSafeInteger(rawBefore) || rawBefore < 0)) {
+          fail(ERROR_CODES.INVALID_ARGUMENT, 'beforeSeq must be a non-negative integer')
+        }
+        const records = await sq.listEvents(identity.sessionId)
+        const candidates = (Array.isArray(records) ? records : [])
+          .filter((record) => {
+            const type = String(record?.type || '')
+            const seq = record?.seq ?? record?.eventSeq
+            return Number.isSafeInteger(seq)
+              && (type.startsWith('user/') || type.startsWith('assistant/'))
+              && (rawBefore === null || seq < rawBefore)
+          })
+          .sort((a, b) => b.seq - a.seq)
+        const page = candidates.slice(0, limit)
+        const messages = []
+        for (const record of page) {
+          const seq = record.seq
+          const window = await sq.readEvent({ sessionId: identity.sessionId, seq, before: 0, after: 0 })
+          const target = window?.target
+            || (Array.isArray(window?.events) ? window.events.find((event) => (event?.seq ?? event?.eventSeq) === seq) : null)
+          if (!target) continue
+          const evidence = eventEvidence(target)
+          if (!evidence.messageId) continue
+          messages.push({
+            seq,
+            messageId: evidence.messageId,
+            role: evidence.role,
+            time: evidence.time ?? record.time ?? null,
+            excerpt: evidence.text.length > 200 ? evidence.text.slice(0, 200) : evidence.text,
+            surface: record.surface ?? 'current'
+          })
+        }
+        const lastSeq = page.length ? page[page.length - 1].seq : null
+        return {
+          ok: true,
+          sessionId: identity.sessionId,
+          sessionCreatedAt: identity.sessionCreatedAt,
+          limit,
+          beforeSeq: rawBefore,
+          messages,
+          nextBeforeSeq: candidates.length > page.length ? lastSeq : null,
+          hasMore: candidates.length > page.length
+        }
+      }
     },
     '/session/list': {
       methods: ['GET', 'HEAD'],

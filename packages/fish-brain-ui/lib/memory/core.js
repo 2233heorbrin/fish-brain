@@ -148,6 +148,17 @@ export function normalizeSourceRef(input, options = {}) {
   const verification = options.trustedSourceRef
     ? 'host'
     : claimedVerification === 'host' ? 'unknown' : claimedVerification
+  // Any event time supplied by the caller is only a claim. Record it under a
+  // dedicated field; it never becomes a verified event time. A verified event
+  // time is available only on the trusted path, where the adapter has already
+  // resolved it from the real host session event.
+  const claimedEventTime = options.trustedSourceRef
+    ? (input.claimedEventTime ? String(input.claimedEventTime) : null)
+    : (input.claimedEventTime || input.eventTime ? String(input.claimedEventTime || input.eventTime) : null)
+  const eventTime = options.trustedSourceRef && input.eventTime ? String(input.eventTime) : null
+  // capturedAt/verifiedAt are server-generated timestamps. Values arriving in
+  // sourceRef input are never accepted as overrides.
+  const now = new Date().toISOString()
   return Object.freeze({
     sessionId,
     sessionCreatedAt,
@@ -155,8 +166,10 @@ export function normalizeSourceRef(input, options = {}) {
     eventSeq,
     messageId,
     role: input.role ? String(input.role) : null,
-    eventTime: input.eventTime || null,
-    capturedAt: input.capturedAt || new Date().toISOString(),
+    eventTime,
+    claimedEventTime,
+    capturedAt: now,
+    verifiedAt: options.trustedSourceRef ? now : null,
     verification,
     claimedVerification: claimedVerification === 'host' && verification !== 'host' ? 'host' : null
   })
@@ -203,8 +216,10 @@ export function computeSourceIdentity(input, options = {}) {
     claimedAuthor: input.claimedAuthor ? String(input.claimedAuthor) : null,
     text,
     contentHash,
-    eventTime: (sourceRef && sourceRef.eventTime) || input.eventTime || null,
-    capturedAt: input.capturedAt || new Date().toISOString(),
+    // Event time is only ever sourced from the verified sourceRef. A bare
+    // browser-supplied input.eventTime is a claim, never a verified time.
+    eventTime: sourceRef && sourceRef.eventTime ? sourceRef.eventTime : null,
+    capturedAt: new Date().toISOString(),
     sourceRef
   })
 }
