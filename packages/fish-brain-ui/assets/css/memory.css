@@ -26,6 +26,7 @@
   border-radius:4px;padding:3px 8px;white-space:nowrap;
 }
 .app-ro.is-local{color:#c9a86a;border-color:rgba(201,168,106,.34);background:rgba(201,168,106,.10)}
+.app-ro.is-view{color:var(--m-muted-2);border-color:var(--m-line-2);background:var(--m-detail)}
 .app-main{position:relative;flex:1;min-height:0}
 .app-view{position:absolute;inset:0;display:none}
 .app-view.is-on{display:flex;flex-direction:column}
@@ -233,6 +234,19 @@
 }
 .mem-field-input:focus{border-color:var(--m-accent)}
 textarea.mem-field-input{line-height:1.6}
+.mem-field-sec{margin-top:12px;padding-top:10px;border-top:1px solid var(--m-line)}
+/* 来源消息选择器（从当前会话按需拉取，只读浏览） */
+.mem-msg-list{display:flex;flex-direction:column;gap:6px;max-height:300px;overflow:auto;margin-top:8px}
+.mem-msg-item{
+  display:grid;grid-template-columns:38px 74px 130px 1fr;gap:8px;align-items:center;
+  width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--m-line);
+  background:var(--m-detail);color:var(--m-ink);text-align:left;font-size:12px;line-height:1.5;
+}
+.mem-msg-item:hover{border-color:var(--m-accent);background:rgba(125,182,164,.06)}
+.mem-msg-seq{font-family:ui-monospace,Consolas,monospace;color:var(--m-accent);font-size:11.5px}
+.mem-msg-role{font-size:11px;color:var(--m-muted-2)}
+.mem-msg-time{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:var(--m-muted-2)}
+.mem-msg-excerpt{color:var(--m-ink);word-break:break-word;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 @media (max-width:900px){
   .mem-body{grid-template-columns:1fr}

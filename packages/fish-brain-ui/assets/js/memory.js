@@ -42,6 +42,14 @@
     errorMessage: '',
     detailOpen: false,
     memEnabled: false,
+    capabilities: null,   // /capabilities 完整响应；session.messagePreview 决定是否显示来源消息选择
+    sessionContext: null, // /session/context 解析出的宿主会话身份（sessionId/sessionCreatedAt/cwd/isSeeded…）
+    bindingRevision: null,// GET /revision 取到的当前 registry revision，绑定写操作的 expectedRevision
+    bindingCreatedAt: null,// 最近一次 bind/rebind 返回的 binding.createdAt，供 rebind/unbind 的 expectedCreatedAt
+    viewMode: 'manage',   // manage（可写） | view（space-view 只读浏览，走 /view/*）
+    reqEpoch: 0,          // 请求代际号：会话/范围切换或新请求发起时递增，迟到响应不得覆盖新状态
+    msgPreview: { beforeSeq: null, nextBeforeSeq: null, hasMore: false, messages: [], loading: false },
+    selectedMessage: null,// 用户在来源消息选择器中选中的一条（{seq,messageId,role,time,excerpt}）
     spaces: [],
     spaceId: null,
     spaceName: ''
@@ -56,6 +64,10 @@
     if (S.sessionId) headers['x-dsh-session-id'] = S.sessionId
     return fetch(url, Object.assign({}, init, { headers: headers }))
   }
+
+  // 请求代际号：会话切换、范围切换、每次本地加载都递增；迟到响应若代际落后必须丢弃。
+  // 这是真实网络乱序保护，不依赖 VM 里的 epoch 断言。
+  function bumpEpoch() { S.reqEpoch += 1; return S.reqEpoch }
 
   function normalizeTopic(value) {
     return String(value || '').trim().replace(/^#+/, '').replace(/\s+/g, ' ').toLocaleLowerCase()
@@ -155,8 +167,12 @@
       var resp = await fetch(MEM_BASE + '/capabilities', { cache: 'no-store' })
       if (!resp.ok) return
       var cap = await resp.json()
+      S.capabilities = cap || null
       S.memEnabled = !!(cap && cap.enabled)
-      if (S.memEnabled) await loadSpaces()
+      if (S.memEnabled) {
+        await loadSpaces()
+        await Promise.all([loadSessionContext(), loadRevision()])
+      }
     } catch (_) { S.memEnabled = false }
   }
 
@@ -169,31 +185,80 @@
     } catch (_) { S.spaces = [] }
   }
 
-  function chooseSource(source, spaceId, spaceName) {
+  // 会话上下文来自 /session/context：只返回宿主已授权的会话身份。
+  // adapter 不返回 boundSpaceId（已按真实路由核对），绑定空间状态由本端选择与 /revision 组合展示。
+  async function loadSessionContext() {
+    var epoch = S.reqEpoch
+    try {
+      var resp = await memFetch(MEM_BASE + '/session/context', { cache: 'no-store' })
+      var data = await resp.json()
+      if (epoch !== S.reqEpoch) return
+      S.sessionContext = (data && data.ok && data.session) ? data.session : null
+    } catch (_) { if (epoch === S.reqEpoch) S.sessionContext = null }
+  }
+
+  // 绑定写操作的 expectedRevision 必须先取当前值；冲突时给出可读提示并刷新。
+  async function loadRevision() {
+    var epoch = S.reqEpoch
+    try {
+      var resp = await memFetch(MEM_BASE + '/revision', { cache: 'no-store' })
+      var data = await resp.json()
+      if (epoch !== S.reqEpoch) return
+      if (data && data.ok) S.bindingRevision = data.revision
+    } catch (_) { /* 保留上一次已知值 */ }
+  }
+
+  // 宿主是否支持从当前会话按需拉消息：由 capabilities.session.messagePreview 决定。
+  function messagePreviewEnabled() {
+    return !!(S.capabilities && S.capabilities.session && S.capabilities.session.messagePreview)
+  }
+
+  function chooseSource(source, spaceId, spaceName, opts) {
+    // 范围切换：递增代际号，使仍在路上的旧请求响应全部作废。
+    bumpEpoch()
     S.source = source
     S.spaceId = spaceId || null
     S.spaceName = spaceName || ''
     S.sel = null
     S.loadState = 'idle'
+    S.selectedMessage = null
+    S.msgPreview = { beforeSeq: null, nextBeforeSeq: null, hasMore: false, messages: [], loading: false }
+    // view：space-view 只读浏览；manage：可写管理。切到非本地空间时回到管理态。
+    S.viewMode = (source === 'local' && opts && opts.view) ? 'view' : 'manage'
     $('memSpacePop').hidden = true
     $('memSpace').setAttribute('aria-expanded', 'false')
     updateSourceButton()
+    load()
+  }
+  // 进入/退出 space-view 只读浏览（沿用本地空间选择，不改数据源区分）。
+  function setViewMode(mode) {
+    if (S.source !== 'local') { toast('请先选择一个本地项目空间'); return }
+    S.viewMode = (mode === 'view') ? 'view' : 'manage'
+    S.sel = null
+    bumpEpoch()
+    updateSourceButton()
+    renderAll()
     load()
   }
   function updateSourceButton() {
     var b = $('memSpace')
     var search = $('memSearch')
     var badge = document.querySelector('.app-ro')
+    var isView = (S.source === 'local' && S.viewMode === 'view')
     if (S.source === 'local') {
-      b.textContent = '当前范围：' + (S.spaceName || '本地空间') + ' · 切换 ▾'
-      if (search) { search.placeholder = '搜索本地空间记忆…'; search.setAttribute('aria-label', '搜索本地空间记忆') }
-      if (badge) { badge.textContent = '本地核心 · 可写'; badge.classList.add('is-local') }
+      b.textContent = '当前范围：' + (S.spaceName || '本地空间') + (isView ? ' · 只读浏览 ▾' : ' · 切换 ▾')
+      if (search) { search.placeholder = isView ? '浏览本地空间记忆（只读）…' : '搜索本地空间记忆…'; search.setAttribute('aria-label', isView ? '浏览本地空间记忆（只读）' : '搜索本地空间记忆') }
+      if (badge) {
+        badge.textContent = isView ? '查看模式 · 只读' : '本地核心 · 可写'
+        badge.classList.toggle('is-local', !isView)
+        badge.classList.toggle('is-view', isView)
+      }
       if ($('memPerson')) $('memPerson').disabled = false
       if ($('memTopic')) $('memTopic').disabled = false
     } else {
       b.textContent = '当前范围：只读投影 · 切换 ▾'
       if (search) { search.placeholder = '搜索只读投影记忆…'; search.setAttribute('aria-label', '搜索只读投影记忆') }
-      if (badge) { badge.textContent = '只读投影'; badge.classList.remove('is-local') }
+      if (badge) { badge.textContent = '只读投影'; badge.classList.remove('is-local'); badge.classList.remove('is-view') }
       if ($('memPerson')) $('memPerson').disabled = true
       if ($('memTopic')) $('memTopic').disabled = true
     }
@@ -236,6 +301,23 @@
     renderAll()
   }
 
+  // space-view 只读浏览：走 GET /view/list（scope=space-view），从不写。
+  // 复用与 /query 相同的筛选语义，但只接受 GET 只读路由。
+  async function viewQuery(body) {
+    var q = new URLSearchParams({ spaceId: body.spaceId })
+    if (body.query) q.set('query', body.query)
+    if (body.kind && body.kind !== 'all') q.set('kind', body.kind)
+    if (body.status && body.status !== 'all') q.set('status', body.status)
+    if (body.time && body.time !== 'all') q.set('time', body.time)
+    if (body.personIds && body.personIds.length) q.set('personIds', body.personIds.join(','))
+    if (body.topics && body.topics.length) q.set('topics', body.topics.join(','))
+    var resp = await memFetch(MEM_BASE + '/view/list?' + q.toString(), { cache: 'no-store' })
+    var data = await resp.json()
+    if (!data || data.ok !== true) throw new Error(data && data.code ? data.code + ': ' + (data.message || '') : 'HTTP ' + resp.status)
+    S.lastQueryVia = 'view'
+    return { data: data, via: 'view' }
+  }
+
   // 把 memory API 行映射为渲染器使用的 node 形状；本地模式展示真实正文。
   function localNode(row) {
     var m = row.memory || {}, s = row.source || {}
@@ -257,16 +339,24 @@
 
   // 人物/主题下拉来自真实 /people /topics：personId 是稳定标识，displayName 只用于显示；
   // 同名不同人按不同 personId 保留为不同条目，不按名字合并。
-  async function loadRefOptions() {
+  async function loadRefOptions(epoch) {
+    if (epoch === undefined) epoch = S.reqEpoch
     var q = new URLSearchParams({ spaceId: S.spaceId })
     var peopleData = { ok: false, people: [] }
     var topicsData = { ok: false, topics: [] }
     try { peopleData = await (await memFetch(MEM_BASE + '/people?' + q.toString(), { cache: 'no-store' })).json() } catch (_) {}
+    if (epoch !== S.reqEpoch) return
     try { topicsData = await (await memFetch(MEM_BASE + '/topics?' + q.toString(), { cache: 'no-store' })).json() } catch (_) {}
+    if (epoch !== S.reqEpoch) return
     var seen = {}
     S.people = (peopleData.people || []).map(function (p) {
       var id = String(p.personId || p.person_id || '')
-      return { personId: id, displayName: String(p.displayName || p.display_name || id), count: Number(p.count || 0) }
+      return {
+        personId: id,
+        displayName: String(p.displayName || p.display_name || id),
+        count: Number(p.count || 0),
+        revision: Number(p.revision || p.rev || 0) || 0
+      }
     }).filter(function (p) {
       if (!p.personId || seen[p.personId]) return false
       seen[p.personId] = 1
@@ -294,6 +384,7 @@
 
   async function loadLocal() {
     if (!S.spaceId) { S.loadState = 'unbound'; renderAll(); return }
+    var epoch = bumpEpoch()
     S.loadState = 'loading'
     renderList()
     try {
@@ -304,7 +395,9 @@
       if (S.time !== 'all') body.time = S.time
       if (S.person !== 'all') body.personIds = [S.person]
       if (S.topic !== 'all') body.topics = [S.topic]
-      var result = await queryRemote(body)
+      // view 模式只读：走 /view/list；其余走管理 /query。两条路径都不在浏览器自报身份。
+      var result = (S.viewMode === 'view') ? await viewQuery(body) : await queryRemote(body)
+      if (epoch !== S.reqEpoch) return
       var data = result.data
       S.nodes = (data.items || []).map(localNode)
       S.facets = data.facets || { people: [], topics: [] }
@@ -313,12 +406,15 @@
       S.nodes.forEach(function (n) { if (n.kind) kinds[n.kind] = 1; if (n.status) statuses[n.status] = 1 })
       fillSelect($('memKind'), Object.keys(kinds), '全部类型')
       fillSelect($('memStatus'), Object.keys(statuses), '全部状态')
-      await loadRefOptions()
+      await loadRefOptions(epoch)
+      if (epoch !== S.reqEpoch) return
       S.loadState = S.nodes.length ? 'ok' : 'empty'
     } catch (err) {
+      if (epoch !== S.reqEpoch) return
       S.loadState = 'error'
       S.errorMessage = String(err && err.message ? err.message : err)
     }
+    if (epoch !== S.reqEpoch) return
     renderAll()
   }
 
@@ -514,13 +610,14 @@
     acts.appendChild(viewBtn)
     var fixBtn = el('button', 'd-btn', '纠错')
     fixBtn.type = 'button'
-    if (S.source === 'local') {
+    var writable = (S.source === 'local' && S.viewMode !== 'view')
+    if (writable) {
       fixBtn.disabled = false
       fixBtn.addEventListener('click', function () { openCorrection(n) })
     } else {
       fixBtn.disabled = true
-      fixBtn.title = '当前只读契约无写入能力'
-      acts.appendChild(el('span', 'mem-pop-badge', '纠错写入未接入'))
+      fixBtn.title = S.viewMode === 'view' ? '查看模式（只读）不发起写请求' : '当前只读契约无写入能力'
+      acts.appendChild(el('span', 'mem-pop-badge', S.viewMode === 'view' ? '查看模式 · 只读' : '纠错写入未接入'))
     }
     acts.appendChild(fixBtn)
     act.appendChild(acts)
@@ -528,10 +625,13 @@
   }
 
   function renderHistoryInline(host, memoryId) {
+    var epoch = S.reqEpoch
+    var path = S.viewMode === 'view' ? '/view/history' : '/history'
     host.appendChild(el('div', 'd-hist-row', '正在读取历史…'))
-    fetch(MEM_BASE + '/history?spaceId=' + encodeURIComponent(S.spaceId) + '&memoryId=' + encodeURIComponent(memoryId), { cache: 'no-store' })
+    memFetch(MEM_BASE + path + '?spaceId=' + encodeURIComponent(S.spaceId) + '&memoryId=' + encodeURIComponent(memoryId), { cache: 'no-store' })
       .then(function (r) { return r.json() })
       .then(function (data) {
+        if (epoch !== S.reqEpoch) return
         clear(host)
         var rows = data && data.ok ? data.history : []
         if (!rows.length) { host.appendChild(el('div', 'd-hist-row', '暂无历史记录')); return }
@@ -542,7 +642,7 @@
           host.appendChild(row)
         })
       })
-      .catch(function () { clear(host); host.appendChild(el('div', 'd-hist-row', '历史读取失败')) })
+      .catch(function () { if (epoch !== S.reqEpoch) return; clear(host); host.appendChild(el('div', 'd-hist-row', '历史读取失败')) })
   }
 
   function kv(k, v, mono) {
@@ -575,7 +675,11 @@
   }
   function updateAddBtn() {
     var b = ensureAddBtn()
-    if (b) b.hidden = !(S.source === 'local')
+    if (b) {
+      b.hidden = !(S.source === 'local' && S.viewMode !== 'view')
+      if (b.hidden) b.disabled = true
+      else b.disabled = false
+    }
   }
 
   function modal(title, build) {
@@ -614,7 +718,117 @@
     return input
   }
 
+  // 来源消息选择器：从当前会话按需拉消息（/session/messages），用户选一条作为来源。
+  // 只在 capabilities.session.messagePreview=true 且处于会话范围时提供；后端无能力不臆造。
+  var MESSAGE_LIMIT = 20
+  function buildSourceRef(msg) {
+    // 服务端校验只用 source.text（此处为完整会话原文），verification:'host' 才触发严格核验。
+    // 选中的消息 excerpt 原样放进 source.text 与 sourceRef.excerpt；eventTime 仅作留痕主张。
+    var sc = S.sessionContext || {}
+    return {
+      verification: 'host',
+      sessionId: sc.sessionId || S.sessionId,
+      sessionCreatedAt: sc.sessionCreatedAt || undefined,
+      eventSeq: msg.seq,
+      messageId: msg.messageId,
+      role: msg.role,
+      excerpt: msg.excerpt || '',
+      eventTime: msg.time || undefined
+    }
+  }
+
+  // inSave: 保存表单里挂到 body 的 selectedRef 容器；返回 {text,ref} 或直接改写 source。
+  function addSourceMessagePicker(body, state, onPicked) {
+    if (!messagePreviewEnabled()) {
+      body.appendChild(el('div', 'mem-pop-note', '当前宿主未提供会话消息预览能力，不能从会话选择来源；来源请手工填写。'))
+      return
+    }
+    var box = el('div', 'mem-field-sec')
+    box.appendChild(el('label', 'mem-field-label', '来源消息（从当前会话选择）'))
+    var pickBtn = el('button', 'd-btn', '从当前会话选择消息')
+    pickBtn.type = 'button'
+    var chosen = el('div', 'mem-pop-note', '未选择会话消息；将按手工来源（manual）保存。')
+    pickBtn.addEventListener('click', function () {
+      openMessagePicker(function (msg) {
+        state.selectedMessage = msg
+        S.selectedMessage = msg
+        chosen.textContent = '已选：#' + msg.seq + ' · ' + (msg.role || '') + ' · ' + fmtTime(msg.time) + ' · ' + (msg.excerpt || '').slice(0, 60)
+        if (onPicked) onPicked(msg)
+      })
+    })
+    box.appendChild(pickBtn)
+    box.appendChild(chosen)
+    body.appendChild(box)
+  }
+
+  function openMessagePicker(onPick) {
+    var epoch = S.reqEpoch
+    S.msgPreview = { beforeSeq: null, nextBeforeSeq: null, hasMore: false, messages: [], loading: false }
+    modal('从当前会话选择消息', function (body, wrap) {
+      body.appendChild(el('div', 'mem-pop-note', '仅列出当前已授权会话的消息（按需拉取，不读全平台历史）。核验说明：角色/性质由消息 role 决定，真实事件时间与指纹由服务端生成，浏览器主张的时间仅留痕。'))
+      var list = el('div', 'mem-msg-list')
+      body.appendChild(list)
+      var moreBtn = el('button', 'd-btn', '加载更早')
+      moreBtn.type = 'button'
+      moreBtn.hidden = true
+      body.appendChild(moreBtn)
+
+      function renderRows() {
+        clear(list)
+        if (!S.msgPreview.messages.length) {
+          list.appendChild(el('div', 'd-hist-row', '当前会话暂无可选消息'))
+          return
+        }
+        S.msgPreview.messages.forEach(function (m) {
+          var row = el('button', 'mem-msg-item')
+          row.type = 'button'
+          row.appendChild(el('span', 'mem-msg-seq', '#' + m.seq))
+          row.appendChild(el('span', 'mem-msg-role', String(m.role || '')))
+          row.appendChild(el('span', 'mem-msg-time', fmtTime(m.time)))
+          row.appendChild(el('span', 'mem-msg-excerpt', m.excerpt || ''))
+          row.addEventListener('click', function () {
+            onPick(m)
+            wrap.remove()
+          })
+          list.appendChild(row)
+        })
+        moreBtn.hidden = !S.msgPreview.hasMore
+        moreBtn.disabled = S.msgPreview.loading
+      }
+
+      async function loadPage(beforeSeq) {
+        var e = epoch
+        S.msgPreview.loading = true
+        renderRows()
+        try {
+          var q = new URLSearchParams({ sessionId: S.sessionId || '', limit: String(MESSAGE_LIMIT) })
+          if (beforeSeq !== null && beforeSeq !== undefined) q.set('beforeSeq', String(beforeSeq))
+          var resp = await memFetch(MEM_BASE + '/session/messages?' + q.toString(), { cache: 'no-store' })
+          var data = await resp.json()
+          if (e !== S.reqEpoch) return
+          if (!data || data.ok !== true) throw new Error(data && data.code ? data.code + ': ' + (data.message || '') : 'HTTP ' + resp.status)
+          var incoming = (data.messages || []).slice()
+          if (beforeSeq === null || beforeSeq === undefined) S.msgPreview.messages = incoming
+          else S.msgPreview.messages = S.msgPreview.messages.concat(incoming)
+          S.msgPreview.beforeSeq = data.beforeSeq === undefined || data.beforeSeq === null ? null : data.beforeSeq
+          S.msgPreview.nextBeforeSeq = data.nextBeforeSeq === undefined || data.nextBeforeSeq === null ? null : data.nextBeforeSeq
+          S.msgPreview.hasMore = !!data.hasMore
+        } catch (err) {
+          if (e !== S.reqEpoch) return
+          list.appendChild(el('div', 'd-hist-row', '消息读取失败：' + String(err.message || err)))
+        }
+        S.msgPreview.loading = false
+        renderRows()
+      }
+      moreBtn.addEventListener('click', function () {
+        if (S.msgPreview.nextBeforeSeq !== null) loadPage(S.msgPreview.nextBeforeSeq)
+      })
+      loadPage(null)
+    })
+  }
+
   function openSaveForm() {
+    if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
     if (S.source !== 'local' || !S.spaceId) { toast('请先选择一个本地项目空间'); return }
     modal('保存记忆（本地空间）', function (body, wrap) {
       var title = field(body, '标题', 'input', { placeholder: '一句话标题' })
@@ -638,6 +852,12 @@
       }))
       var personField = field(body, '关联人物（当前空间）', 'select', { options: personOpts })
       var topicField = field(body, '主题标签（逗号分隔）', 'input', { placeholder: '例如：设计 评审, 架构' })
+      var srcState = { selectedMessage: null }
+      addSourceMessagePicker(body, srcState, function (msg) {
+        // 选中会话消息后，来源原文自动填为该消息摘录，来源性质按角色推定（user→用户明确表达）。
+        text.value = msg.excerpt || ''
+        kind.value = String(msg.role || '').indexOf('user') === 0 ? 'user_stated' : 'system_extracted'
+      })
       var actions = el('div', 'd-actions')
       var save = el('button', 'd-btn', '保存')
       save.type = 'button'
@@ -650,6 +870,14 @@
           refs = [{ personId: chosen, displayName: matched ? matched.displayName : chosen }]
         }
         var labels = topicField.value.split(/[,，]/).map(function (x) { return x.trim() }).filter(Boolean)
+        var msg = srcState.selectedMessage
+        var source = {
+          text: text.value.trim() || content.value.trim(),
+          kind: kind.value,
+          externalMessageId: ext.value.trim() || undefined,
+          sourceNamespace: 'ui-local'
+        }
+        if (msg) source.sourceRef = buildSourceRef(msg)
         var payload = {
           spaceId: S.spaceId,
           title: title.value.trim(),
@@ -658,19 +886,17 @@
           participateInAnswers: participate.value === 'yes',
           peopleRefs: refs,
           topics: labels,
-          source: {
-            text: text.value.trim() || content.value.trim(),
-            kind: kind.value,
-            externalMessageId: ext.value.trim() || undefined,
-            sourceNamespace: 'ui-local'
-          }
+          source: source
         }
         try {
-          var resp = await memFetch(MEM_BASE + '/save', {
+          // 选中会话消息时走 /session/save（session scope），服务端才能做 host 来源核验；
+          // 手工来源仍走 /save（management scope）。
+          var path = msg ? '/session/save' : '/save'
+          var resp = await memFetch(MEM_BASE + path, {
             method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload)
           })
           var data = await resp.json()
-          if (data.ok !== true) throw new Error(data.message || 'HTTP ' + resp.status)
+          if (data.ok !== true) throw new Error(data.code ? data.code + ': ' + (data.message || '') : (data.message || 'HTTP ' + resp.status))
           wrap.remove()
           toast(data.status === 'idempotent' ? '已存在相同来源记忆（幂等）' : '已保存到本地空间')
           S.loadState = 'idle'
@@ -687,6 +913,7 @@
   }
 
   function openCorrection(n) {
+    if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
     modal('纠错（' + firstLine(n.titleZh) + '）', function (body, wrap) {
       var reason = field(body, '纠错原因', 'input', { placeholder: '为什么要修改' })
       var text = field(body, '新来源原文', 'textarea', { placeholder: '可核实的新来源', rows: 3 })
@@ -702,6 +929,10 @@
         options: personOpts, value: currentIds[0] || 'all'
       })
       var topicField = field(body, '主题标签（逗号分隔）', 'input', { value: currentLabels.join(', ') })
+      var srcState = { selectedMessage: null }
+      addSourceMessagePicker(body, srcState, function (msg) {
+        text.value = msg.excerpt || ''
+      })
       var actions = el('div', 'd-actions')
       var save = el('button', 'd-btn', '确认纠错')
       save.type = 'button'
@@ -713,6 +944,9 @@
           refs = [{ personId: chosen, displayName: matched ? matched.displayName : chosen }]
         }
         var labels = topicField.value.split(/[,，]/).map(function (x) { return x.trim() }).filter(Boolean)
+        var msg = srcState.selectedMessage
+        var source = { text: text.value.trim() || content.value.trim(), kind: 'user_stated', sourceNamespace: 'ui-correction' }
+        if (msg) source.sourceRef = buildSourceRef(msg)
         var payload = {
           spaceId: S.spaceId,
           memoryId: n.id,
@@ -721,10 +955,11 @@
           reason: reason.value.trim(),
           peopleRefs: refs,
           topics: labels,
-          source: { text: text.value.trim() || content.value.trim(), kind: 'user_stated', sourceNamespace: 'ui-correction' }
+          source: source
         }
         try {
-          var resp = await memFetch(MEM_BASE + '/correct', {
+          var path = msg ? '/session/correct' : '/correct'
+          var resp = await memFetch(MEM_BASE + path, {
             method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload)
           })
           var data = await resp.json()
@@ -804,12 +1039,19 @@
     if (S.memEnabled && S.spaces.length) {
       pop.appendChild(el('div', 'mem-pop-h', '本地项目空间（内置核心）'))
       S.spaces.forEach(function (sp) {
-        var row = el('div', 'mem-pop-item' + (S.source === 'local' && S.spaceId === sp.spaceId ? ' is-on' : ''))
+        var row = el('div', 'mem-pop-item' + (S.source === 'local' && S.spaceId === sp.spaceId && S.viewMode === 'manage' ? ' is-on' : ''))
         row.appendChild(el('i', ''))
         row.appendChild(el('span', '', sp.displayName || sp.spaceId))
-        row.appendChild(el('span', 'mem-pop-badge', S.source === 'local' && S.spaceId === sp.spaceId ? '当前' : 'SQLite'))
-        row.addEventListener('click', function () { chooseSource('local', sp.spaceId, sp.displayName) })
+        row.appendChild(el('span', 'mem-pop-badge', S.source === 'local' && S.spaceId === sp.spaceId && S.viewMode === 'manage' ? '当前' : '可写'))
+        row.addEventListener('click', function () { chooseSource('local', sp.spaceId, sp.displayName, { view: false }) })
         pop.appendChild(row)
+        // 查看模式（只读）：同一空间以 space-view 只读浏览，走 /view/* 路由，绝不写。
+        var vrow = el('div', 'mem-pop-item' + (S.source === 'local' && S.spaceId === sp.spaceId && S.viewMode === 'view' ? ' is-on' : ''))
+        vrow.appendChild(el('i', ''))
+        vrow.appendChild(el('span', '', '查看模式（只读）· ' + (sp.displayName || sp.spaceId)))
+        vrow.appendChild(el('span', 'mem-pop-badge', S.source === 'local' && S.spaceId === sp.spaceId && S.viewMode === 'view' ? '当前' : '只读'))
+        vrow.addEventListener('click', function () { chooseSource('local', sp.spaceId, sp.displayName, { view: true }) })
+        pop.appendChild(vrow)
       })
     } else {
       var other = el('div', 'mem-pop-item disabled')
@@ -823,6 +1065,151 @@
     cross.appendChild(el('span', 'mem-pop-badge', '未接入'))
     pop.appendChild(cross)
     pop.appendChild(el('div', 'mem-pop-note', '空间切换只选择目标，不提升授权；可信调用者与可见空间由宿主解析。无结果不扩大范围，跨空间查询未接入。'))
+  }
+
+  // ---------- 会话绑定与人物管理 ----------
+  // 绑定三语义：bind / rebind / unbind 都带 expectedRevision（先 GET /revision）。
+  // 当前会话身份来自 /session/context；sessionId 只作为目标，绝不因传入而偷改绑定。
+  function sessionIdForBinding() {
+    return (S.sessionContext && S.sessionContext.sessionId) || S.sessionId || null
+  }
+  function sessionCreatedAtForBinding() {
+    return (S.sessionContext && S.sessionContext.sessionCreatedAt) || null
+  }
+  async function bindingAction(action) {
+    if (!S.spaceId) { toast('请先选择一个本地项目空间'); return }
+    var sid = sessionIdForBinding()
+    if (!sid) { toast('当前没有已授权的宿主会话，不能绑定'); return }
+    // 刷新 expectedRevision，避免用过期的 revision 造成误冲突。
+    await loadRevision()
+    var body = {
+      spaceId: S.spaceId,
+      sessionId: sid,
+      sessionCreatedAt: sessionCreatedAtForBinding(),
+      expectedRevision: S.bindingRevision
+    }
+    if (S.bindingCreatedAt) body.expectedCreatedAt = S.bindingCreatedAt
+    try {
+      var resp = await memFetch(MEM_BASE + '/' + action, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+      })
+      var data = await resp.json()
+      if (data.ok !== true) {
+        if (data.code === 'REVISION_CONFLICT') {
+          toast('版本冲突：绑定已被其他操作更新，请重试')
+          await loadRevision()
+        } else {
+          toast(action + ' 失败：' + (data.code ? data.code + ' · ' : '') + (data.message || ('HTTP ' + resp.status)))
+        }
+        renderDrawer()
+        return
+      }
+      if (typeof data.revision === 'number') S.bindingRevision = data.revision
+      if (data.binding && data.binding.createdAt) S.bindingCreatedAt = data.binding.createdAt
+      if (action === 'unbind') S.bindingCreatedAt = null
+      toast(action === 'bind' ? '已绑定当前会话到本空间' : (action === 'rebind' ? '已改绑到本空间' : '已解绑当前会话'))
+      renderDrawer()
+    } catch (err) { toast(action + ' 失败：' + String(err.message || err)) }
+  }
+
+  function openPersonCreateForm() {
+    if (!S.spaceId) { toast('请先选择一个本地项目空间'); return }
+    modal('创建人物（当前空间）', function (body, wrap) {
+      var name = field(body, '显示名称', 'input', { placeholder: '人物名称' })
+      var aliases = field(body, '别名（逗号分隔，可选）', 'input', { placeholder: '例如：小明, 阿明' })
+      body.appendChild(el('div', 'mem-pop-note', '同名不合并：每次创建生成独立 personId；改名不丢失 ID。'))
+      var actions = el('div', 'd-actions')
+      var save = el('button', 'd-btn', '创建人物')
+      save.type = 'button'
+      save.addEventListener('click', async function () {
+        if (!name.value.trim()) { toast('请填写显示名称'); return }
+        try {
+          var resp = await memFetch(MEM_BASE + '/people/create', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              spaceId: S.spaceId, displayName: name.value.trim(),
+              aliases: aliases.value.split(/[,，]/).map(function (x) { return x.trim() }).filter(Boolean)
+            })
+          })
+          var data = await resp.json()
+          if (data.ok !== true) throw new Error(data.code ? data.code + ': ' + (data.message || '') : 'HTTP ' + resp.status)
+          wrap.remove()
+          toast('人物已创建（' + (data.person && data.person.person_id || '').slice(0, 12) + '）')
+          await loadRefOptions()
+          renderDrawer()
+        } catch (err) { toast('创建人物失败：' + String(err.message || err)) }
+      })
+      actions.appendChild(save)
+      var cancel = el('button', 'd-btn', '取消')
+      cancel.type = 'button'
+      cancel.addEventListener('click', function () { wrap.remove() })
+      actions.appendChild(cancel)
+      body.appendChild(actions)
+    })
+  }
+
+  function openPersonUpdateForm(person) {
+    if (!S.spaceId) { toast('请先选择一个本地项目空间'); return }
+    modal('改名 / 别名（' + person.displayName + '）', function (body, wrap) {
+      body.appendChild(el('div', 'mem-pop-note', '稳定 personId：' + person.personId + ' · 当前版本 r' + (person.revision || 0)))
+      var name = field(body, '显示名称', 'input', { value: person.displayName })
+      var aliases = field(body, '别名（逗号分隔）', 'input', { placeholder: '留空表示不修改别名' })
+      var actions = el('div', 'd-actions')
+      var save = el('button', 'd-btn', '保存修改')
+      save.type = 'button'
+      save.addEventListener('click', async function () {
+        try {
+          var payload = {
+            spaceId: S.spaceId, personId: person.personId,
+            expectedRevision: person.revision || 0, displayName: name.value.trim()
+          }
+          var arr = aliases.value.split(/[,，]/).map(function (x) { return x.trim() }).filter(Boolean)
+          if (arr.length) payload.aliases = arr
+          var resp = await memFetch(MEM_BASE + '/people/update', {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload)
+          })
+          var data = await resp.json()
+          if (data.ok !== true) {
+            if (data.code === 'REVISION_CONFLICT') toast('版本冲突：人物已被其他人修改，请重新打开后再改')
+            else throw new Error(data.code ? data.code + ': ' + (data.message || '') : 'HTTP ' + resp.status)
+            return
+          }
+          wrap.remove()
+          toast('人物已更新到 r' + (data.person && data.person.revision || ''))
+          await loadRefOptions()
+          renderDrawer()
+        } catch (err) { toast('修改人物失败：' + String(err.message || err)) }
+      })
+      actions.appendChild(save)
+      var cancel = el('button', 'd-btn', '取消')
+      cancel.type = 'button'
+      cancel.addEventListener('click', function () { wrap.remove() })
+      actions.appendChild(cancel)
+      body.appendChild(actions)
+    })
+  }
+
+  function openPersonHistoryForm(person) {
+    if (!S.spaceId) { toast('请先选择一个本地项目空间'); return }
+    modal('人物历史（' + person.displayName + '）', function (body, wrap) {
+      var list = el('div', 'mem-msg-list')
+      body.appendChild(list)
+      list.appendChild(el('div', 'd-hist-row', '正在读取历史…'))
+      memFetch(MEM_BASE + '/people/history?spaceId=' + encodeURIComponent(S.spaceId) + '&personId=' + encodeURIComponent(person.personId), { cache: 'no-store' })
+        .then(function (r) { return r.json() })
+        .then(function (data) {
+          clear(list)
+          var rows = (data && data.ok && data.history) || []
+          if (!rows.length) { list.appendChild(el('div', 'd-hist-row', '暂无历史快照')); return }
+          rows.forEach(function (h) {
+            var row = el('div', 'd-hist-row')
+            row.appendChild(el('span', 'd-hist-time', 'r' + (h.revision || '')))
+            row.appendChild(el('span', 'd-hist-desc', String(h.displayName || '') + ' · ' + fmtTime(h.recordedAt)))
+            list.appendChild(row)
+          })
+        })
+        .catch(function () { clear(list); list.appendChild(el('div', 'd-hist-row', '历史读取失败')) })
+    })
   }
 
   // ---------- 管理抽屉 ----------
@@ -840,9 +1227,66 @@
     var s0 = el('div', 'dw-sec')
     s0.appendChild(el('h4', '', '查看范围'))
     s0.appendChild(el('div', 'dw-space', S.source === 'local'
-      ? ('本地项目空间：' + (S.spaceName || S.spaceId))
+      ? ('本地项目空间：' + (S.spaceName || S.spaceId) + (S.viewMode === 'view' ? '（查看模式 · 只读）' : '（可写）'))
       : '只读投影默认视图（接口未提供空间隔离契约，条目来自同一默认作用域）'))
     dw.appendChild(s0)
+
+    // 会话与绑定状态：身份来自 /session/context；绑定目标是当前选中的本地空间。
+    var sb = el('div', 'dw-sec')
+    sb.appendChild(el('h4', '', '会话与绑定'))
+    var sc = S.sessionContext || {}
+    sb.appendChild(dwkv('当前会话', sc.sessionId || '未获取宿主会话上下文'))
+    sb.appendChild(dwkv('会话创建时间', sc.sessionCreatedAt ? fmtTime(sc.sessionCreatedAt) : '—'))
+    sb.appendChild(dwkv('绑定空间', S.spaceId ? (S.spaceName || S.spaceId) : '未选择本地空间'))
+    sb.appendChild(dwkv('绑定修订', S.bindingRevision != null ? ('r' + S.bindingRevision) : '未获取（点刷新重试）'))
+    var bindActions = el('div', 'd-actions')
+    ;['bind', 'rebind', 'unbind'].forEach(function (act) {
+      var btn = el('button', 'd-btn', act === 'bind' ? '绑定' : (act === 'rebind' ? '改绑' : '解绑'))
+      btn.type = 'button'
+      btn.addEventListener('click', function () { bindingAction(act) })
+      bindActions.appendChild(btn)
+    })
+    var refreshBtn = el('button', 'd-btn', '刷新状态')
+    refreshBtn.type = 'button'
+    refreshBtn.addEventListener('click', async function () {
+      await Promise.all([loadSessionContext(), loadRevision()])
+      renderDrawer()
+    })
+    bindActions.appendChild(refreshBtn)
+    sb.appendChild(bindActions)
+    sb.appendChild(el('div', 'dw-note', '绑定写操作带 expectedRevision；版本冲突会给出可读提示并刷新。sessionId 仅作目标，不因传入偷改绑定。'))
+    dw.appendChild(sb)
+
+    // 人物管理：create / update（改名+别名）/ history，稳定 personId，同名不合并。
+    var pm = el('div', 'dw-sec')
+    pm.appendChild(el('h4', '', '人物管理（当前空间）'))
+    if (S.spaceId) {
+      var addP = el('button', 'd-btn', '+ 创建人物')
+      addP.type = 'button'
+      addP.addEventListener('click', openPersonCreateForm)
+      pm.appendChild(addP)
+      if (S.people.length) {
+        S.people.forEach(function (person) {
+          var prow = el('div', 'dw-plugin')
+          prow.appendChild(el('b', '', person.displayName))
+          prow.appendChild(el('span', 'st', 'r' + (person.revision || 0)))
+          var edit = el('button', 'd-btn', '改名/别名')
+          edit.type = 'button'
+          edit.addEventListener('click', function () { openPersonUpdateForm(person) })
+          prow.appendChild(edit)
+          var hist = el('button', 'd-btn', '历史')
+          hist.type = 'button'
+          hist.addEventListener('click', function () { openPersonHistoryForm(person) })
+          prow.appendChild(hist)
+          pm.appendChild(prow)
+        })
+      } else {
+        pm.appendChild(el('div', 'dw-note', '当前空间暂无人物；创建后可在保存/纠错表单中关联。'))
+      }
+    } else {
+      pm.appendChild(el('div', 'dw-note', '请先选择一个本地项目空间。'))
+    }
+    dw.appendChild(pm)
 
     var b = S.binding || {}
     var s1 = el('div', 'dw-sec')
@@ -998,11 +1442,18 @@
       if (nextSession === currentSessionId && nextEpoch === handshakeEpoch) return
       currentSessionId = nextSession
       handshakeEpoch = nextEpoch
+      // 会话切换递增真实网络请求代际号：迟到的旧会话响应不得覆盖新状态。
+      bumpEpoch()
       S.sessionId = nextSession
       S.nodes = []
       S.sel = null
       S.loadState = 'idle'
       S.errorMessage = ''
+      S.sessionContext = null
+      S.bindingRevision = null
+      S.bindingCreatedAt = null
+      S.selectedMessage = null
+      S.msgPreview = { beforeSeq: null, nextBeforeSeq: null, hasMore: false, messages: [], loading: false }
       renderAll()
       if (S.source === 'local' && S.spaceId) loadLocal()
       try {
@@ -1029,7 +1480,11 @@
           time: S.time, kind: S.kind, status: S.status, person: S.person, topic: S.topic,
           people: S.people.length, topics: S.topics.length, facets: S.facets,
           sessionId: S.sessionId, lastQueryVia: S.lastQueryVia,
-          count: S.nodes.length, memEnabled: S.memEnabled, spaceId: S.spaceId, spaces: S.spaces.length }
+          count: S.nodes.length, memEnabled: S.memEnabled, spaceId: S.spaceId, spaces: S.spaces.length,
+          capabilities: S.capabilities, messagePreview: messagePreviewEnabled(),
+          sessionContext: S.sessionContext, bindingRevision: S.bindingRevision,
+          viewMode: S.viewMode, reqEpoch: S.reqEpoch,
+          msgPreview: S.msgPreview, selectedMessage: S.selectedMessage }
       },
       nodes: function () { return S.nodes.map(function (n) { return { id: n.id, title: firstLine(n.titleZh), status: n.status, kind: n.kind } }) },
       visible: function () { return visibleNodes().map(function (n) { return n.id }) },
@@ -1037,10 +1492,17 @@
       topics: function () { return S.topics.slice() },
       select: select,
       setView: setView,
+      setViewMode: setViewMode,
       chooseSource: chooseSource,
       reload: load,
       openSaveForm: openSaveForm,
       openCorrection: openCorrection,
+      openMessagePicker: openMessagePicker,
+      bindingAction: bindingAction,
+      openPersonCreateForm: openPersonCreateForm,
+      openPersonUpdateForm: openPersonUpdateForm,
+      openPersonHistoryForm: openPersonHistoryForm,
+      setSessionContext: function (s) { S.sessionContext = s; S.sessionId = (s && s.sessionId) || S.sessionId },
       spaces: function () { return S.spaces.slice() }
     }
   } catch (_) {}
