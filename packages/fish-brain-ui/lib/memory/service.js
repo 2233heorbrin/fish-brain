@@ -5,7 +5,7 @@ import {
   ERROR_CODES, fail, computeSourceIdentity, sourceIdempotency, assertExpectedRevision,
   nextRevision, buildMemoryRecord, buildHistoryEntry, filterMemories, memoryFacets,
   normalizeScope, normalizeTopics, normalizePersonRefs, normalizeSourceRef,
-  assertSpaceWritable, sessionIdentity
+  assertSpaceWritable, sessionIdentity, sha256Hex
 } from './core.js'
 
 export async function createMemoryService(provider) {
@@ -99,9 +99,9 @@ export async function createMemoryService(provider) {
           spaceId,
           personId: ref.personId
         })
-        const preserved = { ...ref, displayName: ref.displayName || existing.display_name }
-        tx.upsertPerson(spaceId, preserved)
-        return preserved
+        // A memory save references an existing person; it never renames it.
+        // Renames are explicit person operations with expectedRevision.
+        return { ...ref, displayName: existing.display_name }
       }
       tx.upsertPerson(spaceId, ref)
       return ref
@@ -126,10 +126,9 @@ export async function createMemoryService(provider) {
   }
 
   function stableTopicId(spaceId, label) {
-    // Random-looking stable id derived locally; display label may be renamed but
-    // the topic id stays stable for this space.
-    const digest = provider.contractVersion ? label : label
-    return `${digest.length.toString(16)}-${Buffer.from(`${spaceId}\u0000${label}`).toString('hex').slice(0, 20)}`
+    // Full sha256 over contract + space + normalized label. Equal-length labels
+    // must never collide; the id stays stable for this space and label.
+    return sha256Hex(`${provider.contractVersion || 'memory-core-v1'}\u0000${spaceId}\u0000${label}`)
   }
 
   function buildInputWithRefs(spaceId, tx, input, sourceIdentity) {
@@ -386,6 +385,21 @@ export async function createMemoryService(provider) {
     return provider.read(spaceId, (tx) => tx.listPeople(spaceId))
   }
 
+  function createPerson(caller, spaceId, input) {
+    assertBound(caller, spaceId)
+    return provider.createPerson(spaceId, input)
+  }
+
+  function updatePerson(caller, spaceId, input) {
+    assertBound(caller, spaceId)
+    return provider.updatePerson(spaceId, input)
+  }
+
+  function getPersonHistory(caller, spaceId, personId) {
+    assertBound(caller, spaceId)
+    return provider.getPersonHistory(spaceId, personId)
+  }
+
   function listTopics(caller, spaceId) {
     assertBound(caller, spaceId)
     return provider.read(spaceId, (tx) => tx.listTopics(spaceId))
@@ -417,6 +431,6 @@ export async function createMemoryService(provider) {
     sessionSaveMemory, sessionCorrectMemory,
     resolveSession,
     bindSpace, rebindSpace, unbindSpace, archiveSpace,
-    listPeople, listTopics
+    listPeople, createPerson, updatePerson, getPersonHistory, listTopics
   })
 }

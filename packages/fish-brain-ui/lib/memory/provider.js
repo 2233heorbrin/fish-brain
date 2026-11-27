@@ -5,7 +5,7 @@ import { mkdir, readFile, writeFile, rename, access } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import {
-  CONTRACT_VERSION, ERROR_CODES, fail, normalizeSpaceRef, stableKey,
+  CONTRACT_VERSION, ERROR_CODES, fail, normalizeSpaceRef, stableKey, generatedId,
   assertRegistryRevision, assertSpaceWritable, sessionIdentity
 } from './core.js'
 
@@ -15,6 +15,8 @@ const DB_FILE = 'memory.sqlite3'
 
 const CORE_TABLES = ['sources', 'memories', 'history']
 const EXTENDED_TABLES = ['people', 'person_aliases', 'topics', 'memory_people', 'memory_topics', 'source_refs']
+const PERSON_HISTORY_TABLES = ['person_history']
+const ALL_EXTENDED_TABLES = [...EXTENDED_TABLES, ...PERSON_HISTORY_TABLES]
 
 function mapSqliteError(error, fallback) {
   const message = String(error?.message ?? error)
@@ -135,6 +137,7 @@ const EXTENDED_SCHEMA = `
     space_id TEXT NOT NULL,
     person_id TEXT NOT NULL,
     display_name TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (space_id, person_id)
@@ -144,6 +147,14 @@ const EXTENDED_SCHEMA = `
     space_id TEXT NOT NULL,
     person_id TEXT NOT NULL,
     alias TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS person_history (
+    space_id TEXT NOT NULL,
+    person_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (space_id, person_id, revision)
   );
   CREATE TABLE IF NOT EXISTS topics (
     space_id TEXT NOT NULL,
@@ -172,6 +183,7 @@ const EXTENDED_SCHEMA = `
     PRIMARY KEY (source_id, content_hash)
   );
   CREATE INDEX IF NOT EXISTS idx_people_space ON people(space_id);
+  CREATE INDEX IF NOT EXISTS idx_person_history ON person_history(space_id, person_id, revision);
   CREATE INDEX IF NOT EXISTS idx_topics_space ON topics(space_id);
   CREATE INDEX IF NOT EXISTS idx_mem_people ON memory_people(person_id);
   CREATE INDEX IF NOT EXISTS idx_mem_topics ON memory_topics(topic_id);
@@ -192,12 +204,18 @@ class SpaceDb {
     this.db.exec('PRAGMA journal_mode = WAL')
     const names = tableNames(this.db)
     this.extendedSchema = hasAllTables(names, EXTENDED_TABLES)
+    this.personHistorySchema = hasAllTables(names, PERSON_HISTORY_TABLES)
+    this.peopleHasRevision = this.extendedSchema
+      && this.db.prepare('PRAGMA table_info(people)').all().some((column) => column.name === 'revision')
     if (!hasAllTables(names, CORE_TABLES)) {
       if (names.length) fail(ERROR_CODES.STORAGE_CORRUPT, 'existing database is not a memory-core v1 database')
       this.db.exec(CORE_SCHEMA)
       if (createExtended !== false) {
         this.db.exec(EXTENDED_SCHEMA)
-        this.extendedSchema = hasAllTables(tableNames(this.db), EXTENDED_TABLES)
+        const createdNames = tableNames(this.db)
+        this.extendedSchema = hasAllTables(createdNames, EXTENDED_TABLES)
+        this.personHistorySchema = hasAllTables(createdNames, PERSON_HISTORY_TABLES)
+        this.peopleHasRevision = this.db.prepare('PRAGMA table_info(people)').all().some((column) => column.name === 'revision')
       }
     }
     this.tx = this.db.exec.bind(this.db)
@@ -205,6 +223,13 @@ class SpaceDb {
 
   assertExtended() {
     if (!this.extendedSchema) fail(ERROR_CODES.CAPABILITY_DISABLED, 'extended memory schema is not installed; run an explicit upgrade')
+  }
+
+  assertPersonHistory() {
+    this.assertExtended()
+    if (!this.personHistorySchema || !this.peopleHasRevision) {
+      fail(ERROR_CODES.CAPABILITY_DISABLED, 'person revision history is not installed; run an explicit upgrade')
+    }
   }
 
   getSource(sourceId, contentHash) {
@@ -265,25 +290,129 @@ class SpaceDb {
       VALUES (?,?,?,?,?,?)`).run(entry.memoryId, entry.revision, json(entry), entry.reason, entry.operation, entry.recordedAt)
   }
 
+  normalizeAliases(values) {
+    if (!Array.isArray(values)) return []
+    const seen = new Set()
+    const out = []
+    for (const value of values) {
+      const alias = String(value ?? '').trim()
+      if (!alias || seen.has(alias)) continue
+      seen.add(alias)
+      out.push(alias)
+    }
+    return out
+  }
+
+  readPersonAliases(spaceId, personId) {
+    if (!this.extendedSchema) return []
+    return this.db.prepare('SELECT alias FROM person_aliases WHERE space_id=? AND person_id=? ORDER BY alias')
+      .all(spaceId, personId).map((row) => row.alias)
+  }
+
+  writePersonAliases(spaceId, personId, aliases, replace = false) {
+    if (!this.extendedSchema) return
+    if (replace) this.db.prepare('DELETE FROM person_aliases WHERE space_id=? AND person_id=?').run(spaceId, personId)
+    for (const alias of this.normalizeAliases(aliases)) {
+      this.db.prepare(`INSERT OR IGNORE INTO person_aliases (alias_id,space_id,person_id,alias) VALUES (?,?,?,?)`)
+        .run(stableKey('person-alias', `${spaceId}\u0000${personId}\u0000${alias}`), spaceId, personId, alias)
+    }
+  }
+
+  insertPersonHistory(spaceId, personId, revision, payload) {
+    if (!this.personHistorySchema) return
+    this.db.prepare(`INSERT OR IGNORE INTO person_history (space_id,person_id,revision,payload,recorded_at)
+      VALUES (?,?,?,?,?)`).run(spaceId, personId, revision, json(payload), new Date().toISOString())
+  }
+
   getPerson(spaceId, personId) {
     if (!this.extendedSchema) return null
     return this.db.prepare('SELECT * FROM people WHERE space_id=? AND person_id=?').get(spaceId, personId) || null
   }
 
+  // Memory saves may introduce a new person, but they never rename an existing
+  // personId. Renames go through updatePerson with an expectedRevision.
   upsertPerson(spaceId, ref) {
     this.assertExtended()
     const now = new Date().toISOString()
-    this.db.prepare(`INSERT INTO people (space_id,person_id,display_name,created_at,updated_at) VALUES (?,?,?,?,?)
-      ON CONFLICT(space_id,person_id) DO UPDATE SET display_name=excluded.display_name,updated_at=excluded.updated_at`)
-      .run(spaceId, ref.personId, ref.displayName, now, now)
-    for (const alias of ref.aliases || []) {
-      this.db.prepare(`INSERT OR IGNORE INTO person_aliases (alias_id,space_id,person_id,alias) VALUES (?,?,?,?)`)
-        .run(stableKey('person-alias', `${spaceId}\u0000${ref.personId}\u0000${alias}`), spaceId, ref.personId, alias)
+    const aliases = this.normalizeAliases(ref.aliases)
+    if (this.peopleHasRevision && this.personHistorySchema) {
+      this.db.prepare(`INSERT INTO people (space_id,person_id,display_name,revision,created_at,updated_at)
+        VALUES (?,?,?,?,?,?)
+        ON CONFLICT(space_id,person_id) DO UPDATE SET updated_at=excluded.updated_at`)
+        .run(spaceId, ref.personId, ref.displayName, 1, now, now)
+      this.insertPersonHistory(spaceId, ref.personId, 1, { displayName: ref.displayName, aliases })
+    } else {
+      this.db.prepare(`INSERT INTO people (space_id,person_id,display_name,created_at,updated_at)
+        VALUES (?,?,?,?,?)
+        ON CONFLICT(space_id,person_id) DO UPDATE SET updated_at=excluded.updated_at`)
+        .run(spaceId, ref.personId, ref.displayName, now, now)
     }
+    this.writePersonAliases(spaceId, ref.personId, aliases)
+  }
+
+  createPerson(spaceId, input) {
+    this.assertPersonHistory()
+    const personId = input.personId ? String(input.personId) : generatedId('person')
+    const displayName = String(input.displayName ?? '').trim()
+    if (!displayName) fail(ERROR_CODES.INVALID_ARGUMENT, 'person displayName required')
+    if (this.getPerson(spaceId, personId)) {
+      fail(ERROR_CODES.INVALID_ARGUMENT, 'personId already exists', { spaceId, personId })
+    }
+    const now = new Date().toISOString()
+    const aliases = this.normalizeAliases(input.aliases)
+    this.db.prepare(`INSERT INTO people (space_id,person_id,display_name,revision,created_at,updated_at)
+      VALUES (?,?,?,?,?,?)`).run(spaceId, personId, displayName, 1, now, now)
+    this.writePersonAliases(spaceId, personId, aliases)
+    this.insertPersonHistory(spaceId, personId, 1, { displayName, aliases })
+    return this.getPerson(spaceId, personId)
+  }
+
+  updatePerson(spaceId, input) {
+    this.assertPersonHistory()
+    const personId = String(input.personId || '')
+    const existing = this.getPerson(spaceId, personId)
+    if (!existing) fail(ERROR_CODES.INVALID_ARGUMENT, 'personId does not belong to this space', { spaceId, personId })
+    const expectedRevision = input.expectedRevision
+    if (!Number.isInteger(expectedRevision) || expectedRevision < 1) {
+      fail(ERROR_CODES.INVALID_ARGUMENT, 'expectedRevision must be a positive integer')
+    }
+    if (expectedRevision !== existing.revision) {
+      fail(ERROR_CODES.REVISION_CONFLICT, `expected person revision ${expectedRevision} but current is ${existing.revision}`, {
+        expectedRevision, currentRevision: existing.revision
+      })
+    }
+    const displayName = input.displayName === undefined
+      ? existing.display_name : String(input.displayName).trim()
+    if (!displayName) fail(ERROR_CODES.INVALID_ARGUMENT, 'person displayName required')
+    const aliases = input.aliases === undefined
+      ? this.readPersonAliases(spaceId, personId) : this.normalizeAliases(input.aliases)
+    const revision = existing.revision + 1
+    const now = new Date().toISOString()
+    this.db.prepare('UPDATE people SET display_name=?,revision=?,updated_at=? WHERE space_id=? AND person_id=?')
+      .run(displayName, revision, now, spaceId, personId)
+    this.writePersonAliases(spaceId, personId, aliases, true)
+    this.insertPersonHistory(spaceId, personId, revision, { displayName, aliases })
+    return this.getPerson(spaceId, personId)
+  }
+
+  listPersonAliases(spaceId, personId) {
+    return this.readPersonAliases(spaceId, personId)
+  }
+
+  getPersonHistory(spaceId, personId) {
+    this.assertPersonHistory()
+    return this.db.prepare(`SELECT revision,payload,recorded_at FROM person_history
+      WHERE space_id=? AND person_id=? ORDER BY revision ASC`).all(spaceId, personId).map((row) => ({
+      ...parse(row.payload), revision: row.revision, recordedAt: row.recorded_at
+    }))
   }
 
   listPeople(spaceId) {
     if (!this.extendedSchema) return []
+    if (this.peopleHasRevision) {
+      return this.db.prepare('SELECT person_id,display_name,revision,created_at,updated_at FROM people WHERE space_id=?')
+        .all(spaceId)
+    }
     return this.db.prepare('SELECT person_id,display_name FROM people WHERE space_id=?').all(spaceId)
   }
 
@@ -399,6 +528,10 @@ function withTxApi(db) {
     insertHistory: (entry) => db.insertHistory(entry),
     getPerson: (spaceId, personId) => db.getPerson(spaceId, personId),
     upsertPerson: (spaceId, ref) => db.upsertPerson(spaceId, ref),
+    createPerson: (spaceId, input) => db.createPerson(spaceId, input),
+    updatePerson: (spaceId, input) => db.updatePerson(spaceId, input),
+    listPersonAliases: (spaceId, personId) => db.listPersonAliases(spaceId, personId),
+    getPersonHistory: (spaceId, personId) => db.getPersonHistory(spaceId, personId),
     listPeople: (spaceId) => db.listPeople(spaceId),
     getTopicByLabel: (spaceId, label) => db.getTopicByLabel(spaceId, label),
     upsertTopic: (spaceId, ref) => db.upsertTopic(spaceId, ref),
@@ -650,6 +783,10 @@ export async function openProvider({ dataRoot, sqliteModule } = {}) {
     rebindSessionSpace,
     unbindSessionSpace,
     archiveSpace,
+    createPerson: (spaceId, input) => save(spaceId, (tx) => tx.createPerson(spaceId, input)),
+    updatePerson: (spaceId, input) => save(spaceId, (tx) => tx.updatePerson(spaceId, input)),
+    listPersonAliases: (spaceId, personId) => read(spaceId, (tx) => tx.listPersonAliases(spaceId, personId)),
+    getPersonHistory: (spaceId, personId) => read(spaceId, (tx) => tx.getPersonHistory(spaceId, personId)),
     save,
     read,
     close,
@@ -657,13 +794,17 @@ export async function openProvider({ dataRoot, sqliteModule } = {}) {
   })
 }
 
-// Explicit additive upgrade. Existing v1 tables are never altered; only new
-// tables/indexes are created. Safe to repeat. Intended for a temporary synthetic
-// v1 database in tests or a separately authorized migration, never auto-run.
+// Explicit additive upgrade. The upgrade always walks the whole registry root:
+// it is a data-root migration, never a single-space operation. The return value
+// states the scanned and upgraded spaceIds so callers can show the real scope.
+// Safe to repeat. Intended for a temporary synthetic v1 database in tests or a
+// separately authorized migration, never auto-run.
 export async function upgradeSchema({ dataRoot, sqliteModule } = {}) {
   const root = ensureDataRoot(dataRoot)
   const mod = sqliteModule || await loadSqlite()
   const registry = await readRegistry(root)
+  const scanned = registry.spaces.map((space) => space.spaceId)
+  const missing = []
   const created = []
   for (const space of registry.spaces) {
     const dir = join(root, SPACE_DIR, space.spaceKey)
@@ -671,10 +812,17 @@ export async function upgradeSchema({ dataRoot, sqliteModule } = {}) {
     const db = new mod.DatabaseSync(join(dir, DB_FILE))
     try {
       const names = tableNames(db)
-      if (hasAllTables(names, EXTENDED_TABLES)) continue
+      const missingExtended = !hasAllTables(names, EXTENDED_TABLES)
+      const peopleColumns = names.includes('people')
+        ? db.prepare('PRAGMA table_info(people)').all().map((column) => column.name) : []
+      const missingRevision = names.includes('people') && !peopleColumns.includes('revision')
+      const missingHistory = !hasAllTables(names, PERSON_HISTORY_TABLES)
+      if (!missingExtended && !missingRevision && !missingHistory) continue
+      missing.push(space.spaceId)
       db.exec('BEGIN IMMEDIATE')
       try {
         db.exec(EXTENDED_SCHEMA)
+        if (missingRevision) db.exec('ALTER TABLE people ADD COLUMN revision INTEGER NOT NULL DEFAULT 1')
         db.exec('COMMIT')
       } catch (error) {
         try { db.exec('ROLLBACK') } catch {}
@@ -687,7 +835,18 @@ export async function upgradeSchema({ dataRoot, sqliteModule } = {}) {
       try { db.close() } catch {}
     }
   }
-  return { upgraded: created, extendedTables: EXTENDED_TABLES }
+  return {
+    upgraded: created,
+    extendedTables: ALL_EXTENDED_TABLES,
+    scope: {
+      type: 'data-root',
+      dataRoot: root,
+      scannedSpaceIds: scanned,
+      missingSpaceIds: missing,
+      upgradedSpaceIds: created,
+      allSpaces: true
+    }
+  }
 }
 
 export const providerCapabilities = Object.freeze({
@@ -695,6 +854,7 @@ export const providerCapabilities = Object.freeze({
   perSpaceDatabase: true,
   transactionalRevision: true,
   schemaVersion: CONTRACT_VERSION,
-  extendedTables: EXTENDED_TABLES,
-  registryBindings: true
+  extendedTables: ALL_EXTENDED_TABLES,
+  registryBindings: true,
+  personRevisionHistory: true
 })

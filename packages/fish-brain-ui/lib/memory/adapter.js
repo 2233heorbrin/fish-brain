@@ -1,13 +1,12 @@
 // Host adapter: HTTP routes + trust boundary for the built-in memory core.
 // Contract:
-//  - spaceId in body/URL/header is ONLY a target identifier, never authority.
-//  - Trusted caller (allowedSpaces, role, scope, session) must be resolved by
-//    the host via config.resolveTrustedCaller(request). Browser-supplied
-//    sessionId/role/trusted/owner/provenance NEVER grants authority.
+//  - spaceId/sessionId in body/URL/header is ONLY a target identifier, never authority.
+//  - Trusted caller (allowedSpaces, role, scope, session) is resolved by the host.
+//    Browser identity fields in body/URL/header never grant authority.
 //  - management: v0.0.1 owner path, explicit spaceId, read/write.
 //  - space-view: read only; write routes fail explicitly.
 //  - session: spaceId comes from a server-resolved session binding. A requested
-//    spaceId may only confirm the bound space, never replace it.
+//    sessionId only selects among host-listed sessions; it never grants access.
 //  - The feature is OFF by default. When disabled, no provider is opened and
 //    node:sqlite is never imported.
 import { ERROR_CODES, fail, MemoryCoreError, normalizeScope } from './core.js'
@@ -48,59 +47,83 @@ async function readJson(request) {
   try { return JSON.parse(text) } catch { fail(ERROR_CODES.INVALID_ARGUMENT, 'invalid JSON body') }
 }
 
+function scopeOf(caller) {
+  return caller && caller.scope ? normalizeScope(caller.scope) : 'management'
+}
+
+function defaultScopeFor(suffix) {
+  if (String(suffix).startsWith('/session/')) return 'session'
+  if (String(suffix).startsWith('/view/')) return 'space-view'
+  return 'management'
+}
+
 // Default (no config): trust the HOST's native owner admission. Every exact
 // Fetch route receives the request only after the connection plugin enforced
 // Host/Origin fence + signed credential + owner principal. Browser identity
-// fields in body/URL/header are discarded.
+// fields in body/URL/header are discarded. The route itself supplies the scope:
+// session/view work even in a stock install, without a custom resolver.
 const HOST_OWNER_CALLER = Object.freeze({
   trusted: true,
   role: 'owner',
   ownerId: 'owner',
-  scope: 'management',
   canManageSpaces: true,
   allowedSpaces: Object.freeze([])
 })
 
-async function trustedCaller(config, request) {
+async function trustedCaller(config, request, suffix) {
+  const routeDefault = defaultScopeFor(suffix)
   if (typeof config.resolveTrustedCaller === 'function') {
     const caller = await config.resolveTrustedCaller(request)
     if (caller && caller.trusted === true) {
+      const explicit = caller.scope ? normalizeScope(caller.scope) : null
+      // Explicit scope may narrow management routes; it may never widen a
+      // session or view route into management.
+      const allowed = routeDefault === 'management'
+        ? ['management', 'space-view', 'session']
+        : [routeDefault]
+      const scope = explicit && allowed.includes(explicit) ? explicit : routeDefault
       return {
         trusted: true,
         role: caller.role || 'owner',
         ownerId: caller.ownerId || 'owner',
-        scope: normalizeScope(caller.scope),
-        canManageSpaces: caller.canManageSpaces === true,
+        scope,
+        canManageSpaces: caller.canManageSpaces === true && scope === 'management',
         allowedSpaces: Array.isArray(caller.allowedSpaces) ? caller.allowedSpaces : [],
         session: caller.session || null
       }
     }
-    return { trusted: false, allowedSpaces: [], role: 'untrusted', ownerId: null, scope: 'management', canManageSpaces: false, session: null }
+    return { trusted: false, allowedSpaces: [], role: 'untrusted', ownerId: null, scope: routeDefault, canManageSpaces: false, session: null }
   }
-  return HOST_OWNER_CALLER
+  return { ...HOST_OWNER_CALLER, scope: routeDefault, session: null }
 }
 
+// Live accessor: the host may inject sessionQuery after apply(), replace it on
+// Fiber restart, or withdraw it. Never cache the service value itself.
 function sessionQueryFromContext(ctx, config) {
-  if (config.sessionQuery) return { service: config.sessionQuery, remoteAccess: config.remoteAccess || null, dispose: () => {} }
-  let service = null
-  let remoteAccess = config.remoteAccess || null
   const disposers = []
-  if (typeof ctx.inject === 'function') {
-    const queryFiber = ctx.inject(['sessionQuery'], (childCtx) => {
-      if (!service) service = childCtx.sessionQuery || null
-    })
-    if (queryFiber && typeof queryFiber.dispose === 'function') disposers.push(() => queryFiber.dispose())
-    const accessFiber = ctx.inject(['remoteAccess'], (childCtx) => {
-      if (!remoteAccess) remoteAccess = childCtx.remoteAccess || null
-    })
-    if (accessFiber && typeof accessFiber.dispose === 'function') disposers.push(() => accessFiber.dispose())
-  } else if (typeof ctx.get === 'function') {
-    // Only used by lightweight embedded hosts/Cordis contexts; this is a
-    // capability lookup, never a browser-supplied credential.
-    try { service = ctx.get('sessionQuery') || null } catch { service = null }
-    try { remoteAccess = remoteAccess || ctx.get('remoteAccess') || null } catch { remoteAccess = null }
+  if (config.sessionQuery) {
+    return {
+      service: config.sessionQuery,
+      remoteAccess: config.remoteAccess || null,
+      dispose: () => {}
+    }
   }
-  return { service, remoteAccess, dispose: () => disposers.forEach((fn) => fn()) }
+  let injectedCtx = null
+  if (typeof ctx.inject === 'function') {
+    const queryFiber = ctx.inject(['sessionQuery'], (childCtx) => { injectedCtx = childCtx })
+    if (queryFiber && typeof queryFiber.dispose === 'function') disposers.push(() => queryFiber.dispose())
+    const accessFiber = ctx.inject(['remoteAccess'], () => {})
+    if (accessFiber && typeof accessFiber.dispose === 'function') disposers.push(() => accessFiber.dispose())
+  }
+  const fromContext = (name) => {
+    if (typeof ctx.get !== 'function') return null
+    try { return ctx.get(name) || null } catch { return null }
+  }
+  return {
+    get service() { return fromContext('sessionQuery') || injectedCtx?.sessionQuery || null },
+    get remoteAccess() { return config.remoteAccess || fromContext('remoteAccess') || injectedCtx?.remoteAccess || null },
+    dispose: () => disposers.forEach((fn) => { try { fn() } catch {} })
+  }
 }
 
 function sessionRecordIdentity(record) {
@@ -120,69 +143,175 @@ function sessionRecordIdentity(record) {
   }
 }
 
-async function resolveSessionCaller(config, caller, request) {
+function isArchivedRecord(record, identity) {
+  const header = record?.header || record?.session || record || {}
+  return Boolean(record?.archivedAt || header.archivedAt || header.status === 'archived'
+    || record?.status === 'archived' || record?.formatStatus === 'archived')
+}
+
+function isOrdinaryRecord(record, identity) {
+  if (!identity) return false
+  if (identity.isSeeded) return false
+  if (Number(identity.delegationDepth ?? 0) !== 0) return false
+  if (isArchivedRecord(record, identity)) return false
+  return true
+}
+
+function sessionAllowed(remoteAccess, identity) {
+  if (!remoteAccess || typeof remoteAccess.allows !== 'function') return true
+  return Boolean(identity && remoteAccess.allows({ kind: 'session', id: identity.sessionId }))
+}
+
+async function resolveSessionCaller(config, caller, request, binding) {
   if (scopeOf(caller) !== 'session') return caller
   if (caller.session) return caller
   const resolver = config.resolveSessionContext
   if (typeof resolver === 'function') {
     const found = sessionRecordIdentity(await resolver(request))
-    if (!found) fail(ERROR_CODES.SESSION_UNBOUND, 'host session context unavailable')
+    if (!found || !isOrdinaryRecord(found.raw, found)) fail(ERROR_CODES.SESSION_UNBOUND, 'host session context unavailable')
     return { ...caller, session: found }
   }
-  const query = sessionQueryFromContext(request.__memoryCtx || {}, config)
-  if (!query.service || typeof query.service.listSessions !== 'function') {
-    query.dispose()
+  if (!binding.service || typeof binding.service.listSessions !== 'function') {
     fail(ERROR_CODES.SESSION_QUERY_UNAVAILABLE, 'sessionQuery service unavailable')
   }
   try {
-    const records = await query.service.listSessions()
+    const records = await binding.service.listSessions()
     const allowed = records.filter((record) => {
-      if (!query.remoteAccess || typeof query.remoteAccess.allows !== 'function') return true
       const identity = sessionRecordIdentity(record)
-      return Boolean(identity && query.remoteAccess.allows({ kind: 'session', id: identity.sessionId }))
+      return isOrdinaryRecord(record, identity) && sessionAllowed(binding.remoteAccess, identity)
     })
     const requested = request.headers.get('x-dsh-session-id') || new URL(request.url).searchParams.get('sessionId')
     const chosen = requested ? allowed.find((record) => sessionRecordIdentity(record)?.sessionId === requested) : null
     if (!chosen) fail(ERROR_CODES.SESSION_UNBOUND, 'no host-authorized session selected')
     return { ...caller, session: sessionRecordIdentity(chosen) }
   } finally {
-    query.dispose()
+    // binding.dispose belongs to apply() lifetime; never dispose per request.
   }
 }
 
-function scopeOf(caller) {
-  return caller && caller.scope ? normalizeScope(caller.scope) : 'management'
+async function assertBindTarget(binding, input) {
+  if (!binding.service || typeof binding.service.listSessions !== 'function') {
+    fail(ERROR_CODES.SESSION_QUERY_UNAVAILABLE, 'sessionQuery service unavailable')
+  }
+  const records = await binding.service.listSessions()
+  const chosen = records.find((record) => sessionRecordIdentity(record)?.sessionId === input.sessionId)
+  if (!chosen) fail(ERROR_CODES.SESSION_NOT_FOUND, 'session does not exist in host sessionQuery', { sessionId: input.sessionId })
+  const identity = sessionRecordIdentity(chosen)
+  if (!isOrdinaryRecord(chosen, identity)) {
+    fail(ERROR_CODES.SESSION_NOT_FOUND, 'session is seeded, archived or delegated', { sessionId: input.sessionId })
+  }
+  if (input.sessionCreatedAt && input.sessionCreatedAt !== identity.sessionCreatedAt) {
+    fail(ERROR_CODES.SESSION_NOT_FOUND, 'session createdAt does not match host record', {
+      sessionId: input.sessionId,
+      expectedCreatedAt: input.sessionCreatedAt,
+      actualCreatedAt: identity.sessionCreatedAt
+    })
+  }
+  if (!sessionAllowed(binding.remoteAccess, identity)) {
+    fail(ERROR_CODES.SESSION_NOT_FOUND, 'host remoteAccess denies this session', { sessionId: input.sessionId })
+  }
+  return identity
 }
 
-async function verifySessionSource(config, sessionQuery, session, sourceRef) {
-  if (!sourceRef || !session || typeof config.verifySessionSource === 'function') {
-    if (typeof config.verifySessionSource === 'function' && sourceRef && session) {
-      const verified = await config.verifySessionSource({ session, sourceRef })
-      return verified ? { ...sourceRef, verification: 'host', ...verified } : null
-    }
-    return null
+function eventContentText(content) {
+  if (typeof content === 'string') return content
+  if (Array.isArray(content)) {
+    return content.map((block) => {
+      if (!block) return ''
+      if (block.type === 'text' && typeof block.text === 'string') return block.text
+      if (typeof block.text === 'string' && block.type !== 'thinking' && block.type !== 'reasoning') return block.text
+      return ''
+    }).filter(Boolean).join('\n')
   }
-  if (!sessionQuery || typeof sessionQuery.readSession !== 'function') return null
-  const snapshot = await sessionQuery.readSession(session.sessionId)
-  // eventSeq can cross the wire as a decimal string; normalize before strict compare.
+  if (content && typeof content === 'object') {
+    if (typeof content.text === 'string') return content.text
+    if (typeof content.content === 'string') return content.content
+  }
+  return ''
+}
+
+function eventEvidence(event) {
+  const data = event && event.data && typeof event.data === 'object' ? event.data : {}
+  const message = data.message && typeof data.message === 'object' ? data.message : {}
+  const type = String(event?.type || '')
+  const text = eventContentText(message.content ?? data.content ?? event?.content)
+  const messageId = message.id ?? data.messageId ?? data.id ?? event?.messageId ?? null
+  const role = message.role ?? data.role ?? event?.role
+    ?? (type.startsWith('user/') ? 'user' : type.startsWith('assistant/') ? 'assistant' : null)
+  return {
+    seq: event?.seq ?? event?.eventSeq ?? null,
+    messageId: messageId == null ? null : String(messageId),
+    role: role == null ? null : String(role),
+    text,
+    time: event?.time ?? event?.eventTime ?? null
+  }
+}
+
+function normalizedText(value) {
+  return String(value ?? '').replace(/\s+/g, '').trim()
+}
+
+async function verifySessionSource(config, binding, session, sourceRef, claimedText) {
+  if (!sourceRef || sourceRef.verification !== 'host') return null
+  if (!session) fail(ERROR_CODES.SOURCE_VERIFICATION_FAILED, 'host source claim without a resolved session')
+
+  if (sourceRef.sessionId && sourceRef.sessionId !== session.sessionId) {
+    fail(ERROR_CODES.SOURCE_VERIFICATION_FAILED, 'sourceRef.sessionId does not match the host session')
+  }
+  if (sourceRef.sessionCreatedAt && sourceRef.sessionCreatedAt !== session.sessionCreatedAt) {
+    fail(ERROR_CODES.SOURCE_VERIFICATION_FAILED, 'sourceRef.sessionCreatedAt does not match the host session')
+  }
+
+  // Custom hook may add checks, but never replaces the mandatory structural checks.
+  if (typeof config.verifySessionSource === 'function') {
+    const extra = await config.verifySessionSource({ session, sourceRef, claimedText })
+    if (!extra) fail(ERROR_CODES.SOURCE_VERIFICATION_FAILED, 'custom host source verifier rejected the reference')
+  }
+
+  if (!binding.service || typeof binding.service.readSession !== 'function') {
+    fail(ERROR_CODES.SESSION_QUERY_UNAVAILABLE, 'sessionQuery service unavailable for host source verification')
+  }
+  const snapshot = await binding.service.readSession(session.sessionId)
+  const snapshotIdentity = sessionRecordIdentity(snapshot?.session)
+  if (!snapshotIdentity || snapshotIdentity.sessionId !== session.sessionId
+      || snapshotIdentity.sessionCreatedAt !== session.sessionCreatedAt) {
+    fail(ERROR_CODES.SOURCE_VERIFICATION_FAILED, 'session snapshot does not match the host session')
+  }
+
   const seq = typeof sourceRef.eventSeq === 'string' && /^\d+$/.test(sourceRef.eventSeq.trim())
     ? Number(sourceRef.eventSeq.trim()) : sourceRef.eventSeq
-  const needle = sourceRef.messageId || String(sourceRef.eventSeq ?? seq ?? '')
+  if (!Number.isSafeInteger(seq)) fail(ERROR_CODES.SOURCE_VERIFICATION_FAILED, 'host sourceRef requires a valid eventSeq')
   const events = Array.isArray(snapshot.events) ? snapshot.events : []
-  const found = events.find((event) => {
-    if (seq !== null && seq !== undefined && event && (event.seq === seq || event.eventSeq === seq)) return true
-    if (!needle) return false
-    const text = JSON.stringify(event)
-    return text.includes(String(needle))
-  })
-  if (!found) return null
-  const role = found.role || found.message?.role || found.payload?.role || sourceRef.role || null
-  if (role && sourceRef.role && role !== sourceRef.role) return null
+  const found = events.find((event) => (event?.seq ?? event?.eventSeq) === seq)
+  if (!found) fail(ERROR_CODES.SOURCE_VERIFICATION_FAILED, 'eventSeq not found in host session', { eventSeq: seq })
+
+  const evidence = eventEvidence(found)
+  if (!evidence.messageId || !sourceRef.messageId || evidence.messageId !== String(sourceRef.messageId)) {
+    fail(ERROR_CODES.SOURCE_VERIFICATION_FAILED, 'messageId does not match the host event', { eventSeq: seq })
+  }
+  if (!evidence.role || !sourceRef.role || evidence.role !== String(sourceRef.role)) {
+    fail(ERROR_CODES.SOURCE_VERIFICATION_FAILED, 'role does not match the host event', { eventSeq: seq })
+  }
+  const excerpt = normalizedText(claimedText)
+  if (!excerpt || !normalizedText(evidence.text).includes(excerpt)) {
+    fail(ERROR_CODES.SOURCE_VERIFICATION_FAILED, 'claimed text is not an exact excerpt of the host event', { eventSeq: seq })
+  }
   return {
     ...sourceRef,
     verification: 'host',
-    role: role || sourceRef.role,
-    eventTime: found.eventTime || found.time || sourceRef.eventTime || null
+    eventSeq: seq,
+    messageId: evidence.messageId,
+    role: evidence.role,
+    eventTime: sourceRef.eventTime ?? evidence.time ?? null
+  }
+}
+
+function sessionCallerForSave(caller, verified) {
+  return {
+    ...caller,
+    session: verified
+      ? { ...caller.session, verifiedSourceRef: verified, hostVerified: true }
+      : caller.session
   }
 }
 
@@ -194,8 +323,6 @@ export function applyMemoryApi(ctx, config = {}) {
   let provider = null
   let servicePromise = null
   const sessionBinding = sessionQueryFromContext(ctx, config)
-  const sessionQuery = sessionBinding.service
-  const remoteAccess = sessionBinding.remoteAccess
   ctx.effect(() => () => {
     sessionBinding.dispose()
     if (provider) provider.close()
@@ -210,24 +337,35 @@ export function applyMemoryApi(ctx, config = {}) {
     return servicePromise
   }
 
-  const capabilities = enabled
-    ? {
-        enabled: true,
-        contract: 'built-in-local-memory',
-        backend: 'builtin-sqlite',
-        schema: 'memory-core-v1',
-        write: true,
-        scopes: ['management', 'space-view', 'session'],
-        session: {
-          available: Boolean(sessionQuery),
-          remoteAccess: Boolean(remoteAccess),
-          contract: sessionQuery ? 'host-sessionQuery' : 'unavailable'
-        },
-        schemaUpgrade: { available: true, mode: 'additive-tables-only' }
-      }
-    : CAP_DISABLED
+  function currentBinding() {
+    return { service: sessionBinding.service, remoteAccess: sessionBinding.remoteAccess }
+  }
 
-  registerRoute(ctx, `${ROUTE}/capabilities`, ['GET', 'HEAD'], (request) => Promise.resolve(jsonResponse(request, capabilities)))
+  function makeCapabilities() {
+    if (!enabled) return CAP_DISABLED
+    const binding = currentBinding()
+    return {
+      enabled: true,
+      contract: 'built-in-local-memory',
+      backend: 'builtin-sqlite',
+      schema: 'memory-core-v1',
+      write: true,
+      scopes: ['management', 'space-view', 'session'],
+      session: {
+        available: Boolean(binding.service),
+        remoteAccess: Boolean(binding.remoteAccess),
+        contract: binding.service ? 'host-sessionQuery' : 'unavailable'
+      },
+      schemaUpgrade: {
+        available: true,
+        mode: 'additive-tables-only',
+        scope: 'data-root',
+        allSpaces: true
+      }
+    }
+  }
+
+  registerRoute(ctx, `${ROUTE}/capabilities`, ['GET', 'HEAD'], (request) => Promise.resolve(jsonResponse(request, makeCapabilities())))
 
   const routes = {
     '/spaces': {
@@ -280,6 +418,18 @@ export function applyMemoryApi(ctx, config = {}) {
       methods: ['GET', 'HEAD'],
       run: async (service, caller, query) => ({ ok: true, people: await service.listPeople(caller, query.spaceId) })
     },
+    '/people/create': {
+      methods: ['POST'],
+      run: async (service, caller, body) => ({ ok: true, person: await service.createPerson(caller, body.spaceId, body) })
+    },
+    '/people/update': {
+      methods: ['POST'],
+      run: async (service, caller, body) => ({ ok: true, person: await service.updatePerson(caller, body.spaceId, body) })
+    },
+    '/people/history': {
+      methods: ['GET', 'HEAD'],
+      run: async (service, caller, query) => ({ ok: true, history: await service.getPersonHistory(caller, query.spaceId, query.personId) })
+    },
     '/topics': {
       methods: ['GET', 'HEAD'],
       run: async (service, caller, query) => ({ ok: true, topics: await service.listTopics(caller, query.spaceId) })
@@ -290,14 +440,21 @@ export function applyMemoryApi(ctx, config = {}) {
     },
     '/bind': {
       methods: ['POST'],
-      run: async (service, caller, body) => ({ ok: true, ...(await service.bindSpace(caller, body)) })
+      run: async (service, caller, body, request, binding) => {
+        await assertBindTarget(binding, body)
+        return { ok: true, ...(await service.bindSpace(caller, body)) }
+      }
     },
     '/rebind': {
       methods: ['POST'],
-      run: async (service, caller, body) => ({ ok: true, ...(await service.rebindSpace(caller, body)) })
+      run: async (service, caller, body, request, binding) => {
+        await assertBindTarget(binding, body)
+        return { ok: true, ...(await service.rebindSpace(caller, body)) }
+      }
     },
     '/unbind': {
       methods: ['POST'],
+      // A dead/archive/seeded session may still be unbound; no liveness check.
       run: async (service, caller, body) => ({ ok: true, ...(await service.unbindSpace(caller, body)) })
     },
     '/archive': {
@@ -357,24 +514,18 @@ export function applyMemoryApi(ctx, config = {}) {
     },
     '/session/save': {
       methods: ['POST'],
-      run: async (service, caller, body, request) => {
-        if (!sessionQuery && typeof config.verifySessionSource !== 'function') {
-          fail(ERROR_CODES.SESSION_QUERY_UNAVAILABLE, 'sessionQuery service unavailable')
-        }
-        const verified = await verifySessionSource(config, sessionQuery, caller.session, body.source && body.source.sourceRef)
-        const session = verified ? { ...caller.session, verifiedSourceRef: verified, hostVerified: true } : caller.session
-        return { ok: true, ...(await service.sessionSaveMemory({ ...caller, session }, body)) }
+      run: async (service, caller, body, request, binding) => {
+        const sourceRef = body.source && body.source.sourceRef
+        const verified = await verifySessionSource(config, binding, caller.session, sourceRef, body.source && body.source.text)
+        return { ok: true, ...(await service.sessionSaveMemory(sessionCallerForSave(caller, verified), body)) }
       }
     },
     '/session/correct': {
       methods: ['POST'],
-      run: async (service, caller, body) => {
-        if (!sessionQuery && typeof config.verifySessionSource !== 'function') {
-          fail(ERROR_CODES.SESSION_QUERY_UNAVAILABLE, 'sessionQuery service unavailable')
-        }
-        const verified = await verifySessionSource(config, sessionQuery, caller.session, body.source && body.source.sourceRef)
-        const session = verified ? { ...caller.session, verifiedSourceRef: verified, hostVerified: true } : caller.session
-        return { ok: true, ...(await service.sessionCorrectMemory({ ...caller, session }, body)) }
+      run: async (service, caller, body, request, binding) => {
+        const sourceRef = body.source && body.source.sourceRef
+        const verified = await verifySessionSource(config, binding, caller.session, sourceRef, body.source && body.source.text)
+        return { ok: true, ...(await service.sessionCorrectMemory(sessionCallerForSave(caller, verified), body)) }
       }
     }
   } : {}
@@ -386,16 +537,17 @@ export function applyMemoryApi(ctx, config = {}) {
       if (!enabled) return jsonResponse(request, { ...CAP_DISABLED, ok: false }, 400)
       try {
         const service = await getService()
-        let caller = await trustedCaller(config, request)
-        if (scopeOf(caller) === 'session') {
-          request.__memoryCtx = ctx
-          caller = await resolveSessionCaller(config, caller, request)
-        }
+        const binding = currentBinding()
+        let caller = await trustedCaller(config, request, suffix)
+        if (scopeOf(caller) === 'session') caller = await resolveSessionCaller(config, caller, request, binding)
         const url = new URL(request.url)
         const query = Object.fromEntries(url.searchParams.entries())
+        for (const key of ['topicIds', 'personIds', 'topics']) {
+          if (typeof query[key] === 'string' && query[key].length) query[key] = query[key].split(',').map((v) => v.trim()).filter(Boolean)
+        }
         const payload = route.methods.includes('POST') ? await readJson(request) : {}
         const input = { ...query, ...payload }
-        const result = await route.run(service, caller, input, request)
+        const result = await route.run(service, caller, input, request, binding)
         return jsonResponse(request, result)
       } catch (error) {
         return errorResponse(request, error)
@@ -403,7 +555,7 @@ export function applyMemoryApi(ctx, config = {}) {
     })
   }
 
-  return { enabled, routes: Object.keys(routes), base: ROUTE, getService, sessionQueryAvailable: Boolean(sessionQuery) }
+  return { enabled, routes: Object.keys(routes), base: ROUTE, getService, sessionQueryAvailable: Boolean(sessionBinding.service) }
 }
 
 applyMemoryApi.inject = ['connection']

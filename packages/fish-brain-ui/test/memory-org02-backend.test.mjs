@@ -352,22 +352,38 @@ test('[验收5] same name keeps distinct personIds; rename keeps ID; facets and 
     const peopleBefore = await service.listPeople(caller(a.spaceId), a.spaceId)
     assert.equal(peopleBefore.length, 2)
 
-    const renamed = await service.correctMemory(caller(a.spaceId), a.spaceId, {
+    // A memory save only references an existing personId; it must not rename it.
+    const corrected = await service.correctMemory(caller(a.spaceId), a.spaceId, {
       memoryId: first.memory.memoryId, expectedRevision: 1,
-      title: '人物甲改名', source: source('人物甲改名', 'person-3'),
+      title: '人物甲修正', source: source('人物甲修正', 'person-3'),
       peopleRefs: [{ personId: personA, displayName: '张伟（产品）' }]
     })
-    assert.equal(renamed.memory.peopleRefs[0].personId, personA)
-    assert.equal(renamed.memory.peopleRefs[0].displayName, '张伟（产品）')
+    assert.equal(corrected.memory.peopleRefs[0].personId, personA)
+    assert.equal(corrected.memory.peopleRefs[0].displayName, '张伟')
+
+    const peopleUnchanged = await service.listPeople(caller(a.spaceId), a.spaceId)
+    assert.equal(peopleUnchanged.find((item) => item.person_id === personA).display_name, '张伟')
+
+    // Renames are explicit person operations with revision control.
+    const renamed = await service.updatePerson(caller(a.spaceId), a.spaceId, {
+      personId: personA, displayName: '张伟（产品）', aliases: ['小张', '张产品'], expectedRevision: 1
+    })
+    assert.equal(renamed.person_id, personA)
+    assert.equal(renamed.display_name, '张伟（产品）')
+    await expectCode(() => service.updatePerson(caller(a.spaceId), a.spaceId, {
+      personId: personA, displayName: '再次改名', expectedRevision: 1
+    }), ERROR_CODES.REVISION_CONFLICT)
 
     const peopleAfter = await service.listPeople(caller(a.spaceId), a.spaceId)
     assert.equal(peopleAfter.length, 2)
     assert.deepEqual(peopleAfter.map((item) => item.person_id).sort(), [personA, personB].sort())
     assert.equal(peopleAfter.find((item) => item.person_id === personA).display_name, '张伟（产品）')
+    const personHistory = await service.getPersonHistory(caller(a.spaceId), a.spaceId, personA)
+    assert.deepEqual(personHistory.map((item) => item.displayName), ['张伟', '张伟（产品）'])
 
     const history = await service.getHistory(caller(a.spaceId), a.spaceId, first.memory.memoryId)
     assert.equal(history[0].peopleRefs[0].displayName, '张伟')
-    assert.equal(history[1].peopleRefs[0].displayName, '张伟（产品）')
+    assert.equal(history[1].peopleRefs[0].displayName, '张伟')
 
     const result = await service.queryMemories({
       caller: caller(a.spaceId), spaceId: a.spaceId,
@@ -653,4 +669,543 @@ test('[边界B1] string eventSeq is parsed to number and survives source identit
   })
   assert.equal(identity.sourceRef.eventSeq, 42)
   assert.equal(typeof identity.sourceRef.eventSeq, 'number')
+})
+
+// --- Synthetic rc.5 host sessionQuery fixture --------------------------------
+function syntheticSession(overrides = {}) {
+  const header = {
+    id: 'synthetic-session', createdAt: T1, cwd: 'D:/deepseek框架/git/开源/fish-brain',
+    parentSession: null, isSeeded: false, delegationDepth: 0, ...overrides.header
+  }
+  const events = overrides.events || [{
+    seq: 5, type: 'assistant/message', time: 1002,
+    data: {
+      turn: 1,
+      message: {
+        id: 'actual-assistant-message', role: 'assistant',
+        content: [{ type: 'text', text: '真实助手原文' }]
+      }
+    }
+  }]
+  return { header, events, formatStatus: overrides.formatStatus || 'current' }
+}
+
+function syntheticQuery(sessions = [syntheticSession()]) {
+  const state = { sessions }
+  return {
+    state,
+    async listSessions() {
+      return state.sessions.map((item) => ({
+        header: structuredClone(item.header),
+        live: true, persisted: true, formatStatus: item.formatStatus || 'current'
+      }))
+    },
+    async readSession(sessionId) {
+      const item = state.sessions.find((entry) => entry.header.id === sessionId)
+      if (!item) return null
+      return { session: structuredClone(item.header), events: structuredClone(item.events) }
+    }
+  }
+}
+
+function makeLifecycleHost(config = {}) {
+  const routes = new Map()
+  const effectDisposers = []
+  let currentService = null
+  let currentRemote = null
+  const childCtx = { effect: () => () => {} }
+  const ctx = {
+    connection: { fetch: { register: (route) => { routes.set(route.path, route); return () => routes.delete(route.path) } } },
+    effect: (fn) => {
+      const disposer = fn()
+      effectDisposers.push(disposer)
+      return () => {}
+    },
+    inject: (names, callback) => {
+      callback(childCtx)
+      return { dispose: () => {} }
+    },
+    get: (name) => {
+      if (name === 'sessionQuery') return currentService
+      if (name === 'remoteAccess') return currentRemote
+      return null
+    }
+  }
+  const api = applyMemoryApi(ctx, config)
+  return {
+    api, routes,
+    setService: (service) => { currentService = service },
+    setRemoteAccess: (value) => { currentRemote = value },
+    call: async (path, { method = 'GET', body, query = {}, headers = {} } = {}) => {
+      const registered = routes.get(BASE + path)
+      if (!registered) throw new Error(`route not registered: ${BASE}${path}`)
+      const url = new URL(`http://127.0.0.1${BASE}${path}`)
+      for (const [key, value] of Object.entries(query)) url.searchParams.set(key, String(value))
+      const requestHeaders = { ...headers }
+      if (body !== undefined) requestHeaders['content-type'] = 'application/json'
+      const request = new Request(url, {
+        method,
+        headers: requestHeaders,
+        body: body === undefined ? undefined : JSON.stringify(body)
+      })
+      const response = await registered.fetch(request)
+      const text = await response.text()
+      let json = null
+      try { json = text ? JSON.parse(text) : null } catch { json = null }
+      return { status: response.status, json }
+    },
+    dispose: async () => {
+      for (const disposer of effectDisposers) {
+        if (typeof disposer === 'function') await disposer()
+      }
+    }
+  }
+}
+
+// --- 修复1: default install wires session/view without a custom resolver -----
+test('[修复1] default owner install resolves session and space-view scopes by route', async () => {
+  const root = await tempRoot('memorg02-fix1-')
+  const query = syntheticQuery()
+  const host = makeHost({ config: { enabled: true, dataRoot: root, sessionQuery: query } })
+  try {
+    const created = await host.call('/spaces/create', {
+      method: 'POST',
+      body: { ref: { category: 'project', projectKey: 'fix1-default', displayName: 'default' } }
+    })
+    assert.equal(created.status, 200)
+    const spaceId = created.json.space.spaceId
+
+    const bound = await host.call('/bind', {
+      method: 'POST',
+      body: {
+        spaceId, sessionId: 'synthetic-session', sessionCreatedAt: T1,
+        createdAt: T1, expectedRevision: 1
+      }
+    })
+    assert.equal(bound.status, 200, JSON.stringify(bound.json))
+
+    const context = await host.call('/session/context', { query: { sessionId: 'synthetic-session' } })
+    assert.equal(context.status, 200, JSON.stringify(context.json))
+    assert.equal(context.json.session.sessionId, 'synthetic-session')
+
+    const view = await host.call('/view/list', { query: { spaceId } })
+    assert.equal(view.status, 200, JSON.stringify(view.json))
+    assert.ok(Array.isArray(view.json.items))
+
+    const denied = await host.call('/view/save', {
+      method: 'POST', body: { spaceId, title: '只读', body: 'x', source: source('只读', 'fix1') }
+    })
+    assert.equal(denied.status, 400)
+    assert.equal(denied.json.code, ERROR_CODES.SPACE_VIEW_READONLY)
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+})
+
+// --- 修复2: bind/rebind require a live ordinary session -----------------------
+test('[修复2] bind/rebind reject nonexistent, seeded, archived, delegated and createdAt-mismatched sessions', async () => {
+  const root = await tempRoot('memorg02-fix2-')
+  const query = syntheticQuery()
+  const host = makeHost({ config: { enabled: true, dataRoot: root, sessionQuery: query } })
+  try {
+    const created = await host.call('/spaces/create', {
+      method: 'POST',
+      body: { ref: { category: 'project', projectKey: 'fix2-bind', displayName: 'bind' } }
+    })
+    assert.equal(created.status, 200)
+    const spaceId = created.json.space.spaceId
+    const bindBody = (sessionId, sessionCreatedAt = T1, expectedRevision = 1) => ({
+      spaceId, sessionId, sessionCreatedAt, createdAt: sessionCreatedAt, expectedRevision
+    })
+
+    for (const [label, sessionId, sessionCreatedAt] of [
+      ['nonexistent', 'nonexistent-session', T1],
+      ['wrong-createdAt', 'synthetic-session', T2]
+    ]) {
+      const res = await host.call('/bind', { method: 'POST', body: bindBody(sessionId, sessionCreatedAt) })
+      assert.equal(res.status, 400, label)
+      assert.equal(res.json.code, ERROR_CODES.SESSION_NOT_FOUND, label)
+    }
+    assert.equal((await host.call('/revision')).json.revision, 1)
+
+    query.state.sessions = [
+      syntheticSession({ header: { id: 'seeded-session', isSeeded: true } }),
+      syntheticSession({ header: { id: 'archived-session' }, formatStatus: 'archived' }),
+      syntheticSession({ header: { id: 'delegated-session', delegationDepth: 1 } })
+    ]
+    for (const sessionId of ['seeded-session', 'archived-session', 'delegated-session']) {
+      const res = await host.call('/bind', { method: 'POST', body: bindBody(sessionId) })
+      assert.equal(res.status, 400, sessionId)
+      assert.equal(res.json.code, ERROR_CODES.SESSION_NOT_FOUND, sessionId)
+    }
+    assert.equal((await host.call('/revision')).json.revision, 1)
+
+    query.state.sessions = [syntheticSession()]
+    const valid = await host.call('/bind', { method: 'POST', body: bindBody('synthetic-session') })
+    assert.equal(valid.status, 200, JSON.stringify(valid.json))
+    assert.equal(valid.json.result.binding.status, 'active')
+
+    const rebind = await host.call('/rebind', {
+      method: 'POST',
+      body: { spaceId, sessionId: 'nonexistent-session', sessionCreatedAt: T1, expectedRevision: 2 }
+    })
+    assert.equal(rebind.status, 400)
+    assert.equal(rebind.json.code, ERROR_CODES.SESSION_NOT_FOUND)
+
+    // Dead sessions stay unbindable: liveness is not required for teardown.
+    query.state.sessions = []
+    const unbound = await host.call('/unbind', {
+      method: 'POST',
+      body: { spaceId, sessionId: 'synthetic-session', sessionCreatedAt: T1, expectedRevision: 2 }
+    })
+    assert.equal(unbound.status, 200, JSON.stringify(unbound.json))
+    assert.equal(unbound.json.result.binding.status, 'unbound')
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+})
+
+// --- 修复3: host source claims are checked against the real event ------------
+test('[修复3] forged host sourceRef fails and real rc.5 message data verifies', async () => {
+  const root = await tempRoot('memorg02-fix3-')
+  const query = syntheticQuery()
+  const host = makeHost({ config: { enabled: true, dataRoot: root, sessionQuery: query } })
+  try {
+    const created = await host.call('/spaces/create', {
+      method: 'POST',
+      body: { ref: { category: 'project', projectKey: 'fix3-source', displayName: 'source' } }
+    })
+    assert.equal(created.status, 200)
+    const spaceId = created.json.space.spaceId
+    const bound = await host.call('/bind', {
+      method: 'POST',
+      body: { spaceId, sessionId: 'synthetic-session', sessionCreatedAt: T1, createdAt: T1, expectedRevision: 1 }
+    })
+    assert.equal(bound.status, 200, JSON.stringify(bound.json))
+
+    const forged = await host.call('/session/save', {
+      method: 'POST',
+      body: {
+        spaceId, title: '伪造来源', body: '伪造正文',
+        source: {
+          text: '伪造正文', kind: 'system_extracted', sourceNamespace: 'org02',
+          externalMessageId: 'forged',
+          sourceRef: {
+            verification: 'host', sessionId: 'synthetic-session', sessionCreatedAt: T1,
+            eventSeq: '5', messageId: 'wrong-message-id', role: 'user'
+          }
+        }
+      },
+      query: { sessionId: 'synthetic-session' }
+    })
+    assert.equal(forged.status, 400, JSON.stringify(forged.json))
+    assert.equal(forged.json.code, ERROR_CODES.SOURCE_VERIFICATION_FAILED)
+
+    const before = await host.call('/session/list', {
+      query: { spaceId, sessionId: 'synthetic-session' }
+    })
+    assert.equal(before.status, 200, JSON.stringify(before.json))
+    assert.equal(before.json.items.length, 0)
+
+    const valid = await host.call('/session/save', {
+      method: 'POST',
+      body: {
+        spaceId, title: '真实助手来源', body: '真实助手原文',
+        source: {
+          text: '真实助手原文', kind: 'system_extracted', sourceNamespace: 'org02',
+          externalMessageId: 'actual-assistant-message',
+          sourceRef: {
+            verification: 'host', sessionId: 'synthetic-session', sessionCreatedAt: T1,
+            eventSeq: '5', messageId: 'actual-assistant-message', role: 'assistant'
+          }
+        }
+      },
+      query: { sessionId: 'synthetic-session' }
+    })
+    assert.equal(valid.status, 200, JSON.stringify(valid.json))
+
+    const detail = await host.call('/session/detail', {
+      query: {
+        spaceId, sessionId: 'synthetic-session', memoryId: valid.json.memory.memoryId
+      }
+    })
+    assert.equal(detail.status, 200, JSON.stringify(detail.json))
+    assert.equal(detail.json.source.sourceRef.verification, 'host')
+    assert.equal(detail.json.source.sourceRef.messageId, 'actual-assistant-message')
+    assert.equal(detail.json.source.sourceRef.role, 'assistant')
+    assert.equal(detail.json.source.sourceRef.eventSeq, 5)
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+})
+
+// --- 修复4: explicit host mismatch fails; manual/management paths remain -----
+test('[修复4] unmatched host reference writes nothing; manual and management paths remain', async () => {
+  const root = await tempRoot('memorg02-fix4-')
+  const query = syntheticQuery()
+  const host = makeHost({ config: { enabled: true, dataRoot: root, sessionQuery: query } })
+  try {
+    const created = await host.call('/spaces/create', {
+      method: 'POST',
+      body: { ref: { category: 'project', projectKey: 'fix4-manual', displayName: 'manual' } }
+    })
+    assert.equal(created.status, 200)
+    const spaceId = created.json.space.spaceId
+    const bound = await host.call('/bind', {
+      method: 'POST',
+      body: { spaceId, sessionId: 'synthetic-session', sessionCreatedAt: T1, createdAt: T1, expectedRevision: 1 }
+    })
+    assert.equal(bound.status, 200, JSON.stringify(bound.json))
+
+    const unmatched = await host.call('/session/save', {
+      method: 'POST',
+      body: {
+        spaceId, title: '失配', body: '失配正文',
+        source: {
+          text: '失配正文', kind: 'system_extracted', sourceNamespace: 'org02',
+          externalMessageId: 'unmatched',
+          sourceRef: {
+            verification: 'host', sessionId: 'synthetic-session', sessionCreatedAt: T1,
+            eventSeq: 999, messageId: 'missing-message-id', role: 'assistant'
+          }
+        }
+      },
+      query: { sessionId: 'synthetic-session' }
+    })
+    assert.equal(unmatched.status, 400, JSON.stringify(unmatched.json))
+    assert.equal(unmatched.json.code, ERROR_CODES.SOURCE_VERIFICATION_FAILED)
+    assert.equal((await host.call('/session/list', { query: { spaceId, sessionId: 'synthetic-session' } })).json.items.length, 0)
+
+    const manual = await host.call('/session/save', {
+      method: 'POST',
+      body: {
+        spaceId, title: '手填', body: '手填正文',
+        source: {
+          text: '手填正文', kind: 'user_stated', sourceNamespace: 'org02',
+          externalMessageId: 'manual-1',
+          sourceRef: {
+            verification: 'manual', sessionId: 'synthetic-session', sessionCreatedAt: T1,
+            messageId: 'hand-written', role: 'user'
+          }
+        }
+      },
+      query: { sessionId: 'synthetic-session' }
+    })
+    assert.equal(manual.status, 200, JSON.stringify(manual.json))
+    const manualDetail = await host.call('/session/detail', {
+      query: { spaceId, sessionId: 'synthetic-session', memoryId: manual.json.memory.memoryId }
+    })
+    assert.equal(manualDetail.json.source.sourceRef.verification, 'manual')
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+
+  const noSessionRoot = await tempRoot('memorg02-fix4-nosession-')
+  const noSessionHost = makeHost({ config: { enabled: true, dataRoot: noSessionRoot } })
+  try {
+    const created = await noSessionHost.call('/spaces/create', {
+      method: 'POST',
+      body: { ref: { category: 'project', projectKey: 'fix4-legacy', displayName: 'legacy' } }
+    })
+    assert.equal(created.status, 200)
+    const spaceId = created.json.space.spaceId
+    const legacySave = await noSessionHost.call('/save', {
+      method: 'POST',
+      body: {
+        spaceId, title: '旧路径', body: '旧路径正文',
+        source: { text: '旧路径正文', kind: 'user_stated', sourceNamespace: 'org02', externalMessageId: 'legacy-manual' }
+      }
+    })
+    assert.equal(legacySave.status, 200, JSON.stringify(legacySave.json))
+    const sessionRoute = await noSessionHost.call('/session/context', { query: { sessionId: 'synthetic-session' } })
+    assert.equal(sessionRoute.status, 400)
+    assert.equal(sessionRoute.json.code, ERROR_CODES.SESSION_QUERY_UNAVAILABLE)
+  } finally {
+    await noSessionHost.dispose()
+    await rmEventually(noSessionRoot)
+  }
+})
+
+// --- 修复5: equal-length topic labels no longer collide -----------------------
+test('[修复5] equal-length topic labels get distinct stable topicIds', async () => {
+  const root = await tempRoot('memorg02-fix5-topics-')
+  const host = makeHost({ config: { enabled: true, dataRoot: root } })
+  try {
+    const created = await host.call('/spaces/create', {
+      method: 'POST',
+      body: { ref: { category: 'project', projectKey: 'fix5-topic', displayName: 'topic' } }
+    })
+    assert.equal(created.status, 200)
+    const spaceId = created.json.space.spaceId
+
+    const saved = await host.call('/save', {
+      method: 'POST',
+      body: {
+        spaceId, title: '两个等长标签', body: '正文',
+        source: source('两个等长标签', 'fix5-1'), topics: ['猫咪', '狗狗']
+      }
+    })
+    assert.equal(saved.status, 200, JSON.stringify(saved.json))
+    assert.equal(saved.json.memory.topicRefs.length, 2)
+    const catId = saved.json.memory.topicRefs.find((ref) => ref.label === '猫咪').topicId
+    const dogId = saved.json.memory.topicRefs.find((ref) => ref.label === '狗狗').topicId
+    assert.notEqual(catId, dogId)
+
+    const detail = await host.call('/detail', { query: { spaceId, memoryId: saved.json.memory.memoryId } })
+    assert.equal(detail.status, 200)
+    assert.equal(detail.json.memory.topicRefs.length, 2)
+    assert.deepEqual(detail.json.memory.topicRefs.map((ref) => ref.label).sort(), ['狗狗', '猫咪'])
+
+    const catalog = await host.call('/topics', { query: { spaceId } })
+    assert.equal(catalog.json.topics.length, 2)
+    assert.deepEqual(catalog.json.topics.map((item) => item.label).sort(), ['狗狗', '猫咪'])
+
+    const query = await host.call('/query', { query: { spaceId } })
+    assert.equal(query.json.facets.topics.length, 2)
+
+    const catOnly = await host.call('/query', { query: { spaceId, topicIds: catId } })
+    assert.equal(catOnly.json.items.length, 1)
+    assert.equal(catOnly.json.items[0].memory.memoryId, saved.json.memory.memoryId)
+    const dogOnly = await host.call('/query', { query: { spaceId, topicIds: dogId } })
+    assert.equal(dogOnly.json.items.length, 1)
+    assert.equal(dogOnly.json.items[0].memory.memoryId, saved.json.memory.memoryId)
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+})
+
+// --- 修复6: explicit person create/update/alias/revision via adapter ----------
+test('[修复6] people have independent create/update/alias/history and revision conflict', async () => {
+  const root = await tempRoot('memorg02-fix6-people-')
+  const host = makeHost({ config: { enabled: true, dataRoot: root } })
+  try {
+    const created = await host.call('/spaces/create', {
+      method: 'POST',
+      body: { ref: { category: 'project', projectKey: 'fix6-people', displayName: 'people' } }
+    })
+    assert.equal(created.status, 200)
+    const spaceId = created.json.space.spaceId
+
+    const first = await host.call('/people/create', {
+      method: 'POST', body: { spaceId, displayName: '同名', aliases: ['旧昵称'] }
+    })
+    const second = await host.call('/people/create', {
+      method: 'POST', body: { spaceId, displayName: '同名' }
+    })
+    assert.equal(first.status, 200, JSON.stringify(first.json))
+    assert.equal(second.status, 200, JSON.stringify(second.json))
+    assert.notEqual(first.json.person.person_id, second.json.person.person_id)
+
+    const updated = await host.call('/people/update', {
+      method: 'POST',
+      body: {
+        spaceId, personId: first.json.person.person_id, displayName: '改名',
+        aliases: ['新昵称'], expectedRevision: 1
+      }
+    })
+    assert.equal(updated.status, 200, JSON.stringify(updated.json))
+    assert.equal(updated.json.person.display_name, '改名')
+
+    const conflict = await host.call('/people/update', {
+      method: 'POST',
+      body: {
+        spaceId, personId: first.json.person.person_id, displayName: '再次改名', expectedRevision: 1
+      }
+    })
+    assert.equal(conflict.status, 400)
+    assert.equal(conflict.json.code, ERROR_CODES.REVISION_CONFLICT)
+
+    const history = await host.call('/people/history', {
+      query: { spaceId, personId: first.json.person.person_id }
+    })
+    assert.equal(history.status, 200)
+    assert.deepEqual(history.json.history.map((item) => item.displayName), ['同名', '改名'])
+
+    const saved = await host.call('/save', {
+      method: 'POST',
+      body: {
+        spaceId, title: '旧表单名', body: '正文',
+        source: source('旧表单名', 'fix6-1'),
+        peopleRefs: [{ personId: first.json.person.person_id, displayName: '旧表单名' }]
+      }
+    })
+    assert.equal(saved.status, 200, JSON.stringify(saved.json))
+    assert.equal(saved.json.memory.peopleRefs[0].displayName, '改名')
+    const people = await host.call('/people', { query: { spaceId } })
+    assert.equal(people.json.people.find((item) => item.person_id === first.json.person.person_id).display_name, '改名')
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+})
+
+// --- 修复7: sessionQuery is resolved live across inject/withdraw -------------
+test('[修复7] late-injected and withdrawn sessionQuery is resolved live', async () => {
+  const root = await tempRoot('memorg02-fix7-live-')
+  const host = makeLifecycleHost({ enabled: true, dataRoot: root })
+  try {
+    const missing = await host.call('/session/context', { query: { sessionId: 'synthetic-session' } })
+    assert.equal(missing.status, 400)
+    assert.equal(missing.json.code, ERROR_CODES.SESSION_QUERY_UNAVAILABLE)
+
+    host.setService(syntheticQuery())
+    const present = await host.call('/session/context', { query: { sessionId: 'synthetic-session' } })
+    assert.equal(present.status, 200, JSON.stringify(present.json))
+    assert.equal(present.json.session.sessionId, 'synthetic-session')
+
+    host.setService(null)
+    const withdrawn = await host.call('/session/context', { query: { sessionId: 'synthetic-session' } })
+    assert.equal(withdrawn.status, 400)
+    assert.equal(withdrawn.json.code, ERROR_CODES.SESSION_QUERY_UNAVAILABLE)
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+})
+
+// --- 修复8: /upgrade reports real data-root scope ----------------------------
+test('[修复8] /upgrade states data-root scope and upgraded spaceIds', async () => {
+  const root = await tempRoot('memorg02-fix8-upgrade-')
+  try {
+    const sqlite = await sqliteModule()
+    const provider = await openProvider({ dataRoot: root })
+    const service = await createMemoryService(provider)
+    const space = await service.createSpace(admin(), {
+      category: 'project', projectKey: 'fix8-upgrade', displayName: 'upgrade'
+    })
+    await service.saveMemory(caller(space.spaceId), space.spaceId, {
+      title: '旧库', body: '旧库正文', source: source('旧库', 'fix8-1')
+    })
+    provider.close()
+
+    const dbPath = join(root, 'spaces', space.spaceKey, 'memory.sqlite3')
+    const db = new sqlite.DatabaseSync(dbPath)
+    for (const table of providerCapabilities.extendedTables) db.exec(`DROP TABLE IF EXISTS ${table}`)
+    db.close()
+
+    const host = makeHost({ config: { enabled: true, dataRoot: root } })
+    try {
+      const upgraded = await host.call('/upgrade', { method: 'POST', body: {} })
+      assert.equal(upgraded.status, 200, JSON.stringify(upgraded.json))
+      assert.equal(upgraded.json.scope.type, 'data-root')
+      assert.equal(upgraded.json.scope.allSpaces, true)
+      assert.deepEqual(upgraded.json.scope.scannedSpaceIds, [space.spaceId])
+      assert.deepEqual(upgraded.json.scope.upgradedSpaceIds, [space.spaceId])
+      assert.deepEqual(upgraded.json.upgraded, [space.spaceId])
+      assert.ok(!JSON.stringify(upgraded.json).includes('single-space'), 'must not claim single-space upgrade')
+
+      const again = await host.call('/upgrade', { method: 'POST', body: {} })
+      assert.equal(again.status, 200)
+      assert.deepEqual(again.json.scope.upgradedSpaceIds, [])
+    } finally {
+      await host.dispose()
+    }
+  } finally {
+    await rmEventually(root)
+  }
 })
