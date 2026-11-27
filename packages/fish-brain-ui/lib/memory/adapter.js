@@ -164,10 +164,13 @@ async function verifySessionSource(config, sessionQuery, session, sourceRef) {
   }
   if (!sessionQuery || typeof sessionQuery.readSession !== 'function') return null
   const snapshot = await sessionQuery.readSession(session.sessionId)
-  const needle = sourceRef.messageId || String(sourceRef.eventSeq ?? '')
+  // eventSeq can cross the wire as a decimal string; normalize before strict compare.
+  const seq = typeof sourceRef.eventSeq === 'string' && /^\d+$/.test(sourceRef.eventSeq.trim())
+    ? Number(sourceRef.eventSeq.trim()) : sourceRef.eventSeq
+  const needle = sourceRef.messageId || String(sourceRef.eventSeq ?? seq ?? '')
   const events = Array.isArray(snapshot.events) ? snapshot.events : []
   const found = events.find((event) => {
-    if (sourceRef.eventSeq !== null && event && (event.seq === sourceRef.eventSeq || event.eventSeq === sourceRef.eventSeq)) return true
+    if (seq !== null && seq !== undefined && event && (event.seq === seq || event.eventSeq === seq)) return true
     if (!needle) return false
     const text = JSON.stringify(event)
     return text.includes(String(needle))

@@ -135,7 +135,11 @@ export function normalizeSourceRef(input, options = {}) {
   const sessionId = input.sessionId ? String(input.sessionId) : null
   const sessionCreatedAt = input.sessionCreatedAt ? String(input.sessionCreatedAt) : null
   const messageId = input.messageId ? String(input.messageId) : null
-  const eventSeq = Number.isSafeInteger(input.eventSeq) ? input.eventSeq : null
+  // eventSeq may arrive as a string (DOM dataset / URL / postMessage). Accept a
+  // canonical decimal string so host verification does not silently drop it.
+  const seqValue = typeof input.eventSeq === 'string' && /^\d+$/.test(input.eventSeq.trim())
+    ? Number(input.eventSeq.trim()) : input.eventSeq
+  const eventSeq = Number.isSafeInteger(seqValue) ? seqValue : null
   const sessionKey = sessionId && sessionCreatedAt ? sessionIdentity(sessionId, sessionCreatedAt).sessionKey : null
   const claimedVerification = normalizeVerification(input.verification)
   // A browser-supplied "host" claim never becomes host evidence. Only the

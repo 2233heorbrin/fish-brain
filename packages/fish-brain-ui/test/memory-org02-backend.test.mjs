@@ -641,3 +641,16 @@ test('[验收8] installed host sessionQuery module loads and drives adapter sess
     await rmEventually(root)
   }
 })
+
+// --- 9. Boundary check B1: eventSeq arriving as a decimal string ------------
+test('[边界B1] string eventSeq is parsed to number and survives source identity', () => {
+  const base = { sessionId: 's', sessionCreatedAt: T1, verification: 'manual', role: 'user' }
+  assert.equal(normalizeSourceRef({ ...base, eventSeq: '7' }).eventSeq, 7)
+  assert.equal(normalizeSourceRef({ ...base, eventSeq: '9007199254740993' }).eventSeq, null)
+  const identity = computeSourceIdentity({
+    text: '字符串序号', kind: 'user_stated', sourceNamespace: 't',
+    sourceRef: { ...base, eventSeq: '42' }
+  })
+  assert.equal(identity.sourceRef.eventSeq, 42)
+  assert.equal(typeof identity.sourceRef.eventSeq, 'number')
+})
