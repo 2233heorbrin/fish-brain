@@ -43,7 +43,8 @@
     detailOpen: false,
     memEnabled: false,
     capabilities: null,   // /capabilities 完整响应；session.messagePreview 决定是否显示来源消息选择
-    sessionContext: null, // /session/context 解析出的宿主会话身份（sessionId/sessionCreatedAt/cwd/isSeeded…）
+    sessionContext: null, // /session/context 解析出的宿主会话身份（sessionId/sessionCreatedAt/isSeeded…）
+    bindingFacts: null,   // /session/context.binding 解析出的服务端绑定事实，不取当前查看范围
     bindingRevision: null,// GET /revision 取到的当前 registry revision，绑定写操作的 expectedRevision
     bindingCreatedAt: null,// 最近一次 bind/rebind 返回的 binding.createdAt，供 rebind/unbind 的 expectedCreatedAt
     viewMode: 'manage',   // manage（可写） | view（space-view 只读浏览，走 /view/*）
@@ -185,8 +186,8 @@
     } catch (_) { S.spaces = [] }
   }
 
-  // 会话上下文来自 /session/context：只返回宿主已授权的会话身份。
-  // adapter 不返回 boundSpaceId（已按真实路由核对），绑定空间状态由本端选择与 /revision 组合展示。
+  // 会话上下文来自 /session/context：只返回宿主已授权的会话身份与服务端绑定事实。
+  // binding.status=active/unbound/none 由服务端判定；浏览器当前查看范围不冒充绑定目标。
   async function loadSessionContext() {
     var epoch = S.reqEpoch
     try {
@@ -194,7 +195,13 @@
       var data = await resp.json()
       if (epoch !== S.reqEpoch) return
       S.sessionContext = (data && data.ok && data.session) ? data.session : null
-    } catch (_) { if (epoch === S.reqEpoch) S.sessionContext = null }
+      S.bindingFacts = (data && data.ok && data.binding) ? data.binding : null
+    } catch (_) {
+      if (epoch === S.reqEpoch) {
+        S.sessionContext = null
+        S.bindingFacts = null
+      }
+    }
   }
 
   // 绑定写操作的 expectedRevision 必须先取当前值；冲突时给出可读提示并刷新。
@@ -862,6 +869,8 @@
       var save = el('button', 'd-btn', '保存')
       save.type = 'button'
       save.addEventListener('click', async function () {
+        // 提交前再核一次：表单可能在可写态打开，点击时已切成 space-view 只读。
+        if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
         if (!title.value.trim() || (!text.value.trim() && !content.value.trim())) { toast('标题与正文/来源原文不能同时为空'); return }
         var refs = []
         var chosen = personField.value
@@ -928,15 +937,28 @@
       var personField = field(body, '关联人物（当前空间）', 'select', {
         options: personOpts, value: currentIds[0] || 'all'
       })
+      // 默认沿用原记忆的来源性质；没有来源性质时按旧路径 user_stated。
+      var rawKind = n._m && (n._m.sourceKind || n._m.source_kind)
+      var initialKind = rawKind && SOURCE_KIND_LABEL[rawKind] ? rawKind : 'user_stated'
+      var kind = field(body, '来源性质', 'select', { options: [
+        { value: 'user_stated', label: '用户明确表达' },
+        { value: 'system_extracted', label: '系统提炼' },
+        { value: 'model_inferred', label: '模型推断' }
+      ], value: initialKind })
+      body.appendChild(el('div', 'mem-pop-note', '助手消息不作为用户陈述；选中 assistant 消息后自动改为系统提炼。'))
       var topicField = field(body, '主题标签（逗号分隔）', 'input', { value: currentLabels.join(', ') })
       var srcState = { selectedMessage: null }
       addSourceMessagePicker(body, srcState, function (msg) {
         text.value = msg.excerpt || ''
+        // 消息角色决定来源性质：user→user_stated，assistant→system_extracted。
+        kind.value = String(msg.role || '').indexOf('user') === 0 ? 'user_stated' : 'system_extracted'
       })
       var actions = el('div', 'd-actions')
       var save = el('button', 'd-btn', '确认纠错')
       save.type = 'button'
       save.addEventListener('click', async function () {
+        // 提交前再核一次：表单可能在可写态打开，点击时已切成 space-view 只读。
+        if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
         var refs = []
         var chosen = personField.value
         if (chosen && chosen !== 'all') {
@@ -945,7 +967,7 @@
         }
         var labels = topicField.value.split(/[,，]/).map(function (x) { return x.trim() }).filter(Boolean)
         var msg = srcState.selectedMessage
-        var source = { text: text.value.trim() || content.value.trim(), kind: 'user_stated', sourceNamespace: 'ui-correction' }
+        var source = { text: text.value.trim() || content.value.trim(), kind: kind.value, sourceNamespace: 'ui-correction' }
         if (msg) source.sourceRef = buildSourceRef(msg)
         var payload = {
           spaceId: S.spaceId,
@@ -984,6 +1006,7 @@
   // trusted admin identity; browser fields never grant authority. A non-admin
   // caller receives SPACE_UNBOUND from the adapter and we surface it faithfully.
   function openCreateSpace() {
+    if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
     modal('新建项目空间', function (body, wrap) {
       var projectKey = field(body, '项目键（稳定标识）', 'input', { placeholder: '例如 proj-team-01' })
       var display = field(body, '显示名称', 'input', { placeholder: '便于识别的名称' })
@@ -994,6 +1017,7 @@
       var save = el('button', 'd-btn', '创建空间')
       save.type = 'button'
       save.addEventListener('click', async function () {
+        if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
         if (!projectKey.value.trim()) { toast('请填写项目键'); return }
         var ref = { category: 'project', projectKey: projectKey.value.trim(), displayName: display.value.trim() || projectKey.value.trim() }
         if (ext.value.trim()) ref.externalSpaceId = ext.value.trim()
@@ -1023,11 +1047,13 @@
     var pop = $('memSpacePop')
     clear(pop)
     pop.appendChild(el('div', 'mem-pop-h', '查看范围 / 数据源'))
-    if (S.memEnabled) {
+    if (S.memEnabled && S.viewMode !== 'view') {
       var createBtn = el('button', 'd-btn mem-space-create', '+ 新建项目空间')
       createBtn.type = 'button'
       createBtn.addEventListener('click', function () { openCreateSpace() })
       pop.appendChild(createBtn)
+    } else if (S.memEnabled && S.viewMode === 'view') {
+      pop.appendChild(el('div', 'mem-pop-note', '查看模式（只读）不提供写操作：新建项目空间入口不可用。'))
     }
     var ro = el('div', 'mem-pop-item' + (S.source === 'readonly' ? ' is-on' : ''))
     ro.appendChild(el('i', ''))
@@ -1077,11 +1103,14 @@
     return (S.sessionContext && S.sessionContext.sessionCreatedAt) || null
   }
   async function bindingAction(action) {
+    if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
     if (!S.spaceId) { toast('请先选择一个本地项目空间'); return }
     var sid = sessionIdForBinding()
     if (!sid) { toast('当前没有已授权的宿主会话，不能绑定'); return }
     // 刷新 expectedRevision，避免用过期的 revision 造成误冲突。
     await loadRevision()
+    // 等待 revision 期间可能切成只读；这里再核一次，杜绝迟到写请求。
+    if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
     var body = {
       spaceId: S.spaceId,
       sessionId: sid,
@@ -1113,6 +1142,7 @@
   }
 
   function openPersonCreateForm() {
+    if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
     if (!S.spaceId) { toast('请先选择一个本地项目空间'); return }
     modal('创建人物（当前空间）', function (body, wrap) {
       var name = field(body, '显示名称', 'input', { placeholder: '人物名称' })
@@ -1122,6 +1152,7 @@
       var save = el('button', 'd-btn', '创建人物')
       save.type = 'button'
       save.addEventListener('click', async function () {
+        if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
         if (!name.value.trim()) { toast('请填写显示名称'); return }
         try {
           var resp = await memFetch(MEM_BASE + '/people/create', {
@@ -1149,6 +1180,7 @@
   }
 
   function openPersonUpdateForm(person) {
+    if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
     if (!S.spaceId) { toast('请先选择一个本地项目空间'); return }
     modal('改名 / 别名（' + person.displayName + '）', function (body, wrap) {
       body.appendChild(el('div', 'mem-pop-note', '稳定 personId：' + person.personId + ' · 当前版本 r' + (person.revision || 0)))
@@ -1158,6 +1190,7 @@
       var save = el('button', 'd-btn', '保存修改')
       save.type = 'button'
       save.addEventListener('click', async function () {
+        if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
         try {
           var payload = {
             spaceId: S.spaceId, personId: person.personId,
@@ -1212,6 +1245,15 @@
     })
   }
 
+  // 绑定事实只来自 /session/context.binding；当前查看空间不属于绑定事实。
+  function bindingFactLabel() {
+    var b = S.bindingFacts || {}
+    var target = b.spaceName || b.spaceId || ''
+    if (b.status === 'active') return target ? (target + '（已绑定）') : '已绑定（未返回空间标识）'
+    if (b.status === 'unbound') return target ? (target + ' · 已解绑（非当前有效绑定）') : '已解绑（非当前有效绑定）'
+    return '未绑定'
+  }
+
   // ---------- 管理抽屉 ----------
   function renderDrawer() {
     var dw = $('memDrawer')
@@ -1231,21 +1273,27 @@
       : '只读投影默认视图（接口未提供空间隔离契约，条目来自同一默认作用域）'))
     dw.appendChild(s0)
 
-    // 会话与绑定状态：身份来自 /session/context；绑定目标是当前选中的本地空间。
+    // 会话与绑定状态：身份与绑定事实均来自 /session/context；查看范围不参与绑定呈现。
     var sb = el('div', 'dw-sec')
     sb.appendChild(el('h4', '', '会话与绑定'))
     var sc = S.sessionContext || {}
+    var bf = S.bindingFacts || {}
+    var shownRevision = bf.revision != null ? bf.revision : S.bindingRevision
     sb.appendChild(dwkv('当前会话', sc.sessionId || '未获取宿主会话上下文'))
     sb.appendChild(dwkv('会话创建时间', sc.sessionCreatedAt ? fmtTime(sc.sessionCreatedAt) : '—'))
-    sb.appendChild(dwkv('绑定空间', S.spaceId ? (S.spaceName || S.spaceId) : '未选择本地空间'))
-    sb.appendChild(dwkv('绑定修订', S.bindingRevision != null ? ('r' + S.bindingRevision) : '未获取（点刷新重试）'))
+    sb.appendChild(dwkv('绑定空间', bindingFactLabel()))
+    sb.appendChild(dwkv('绑定修订', shownRevision != null ? ('r' + shownRevision) : '未获取（点刷新重试）'))
     var bindActions = el('div', 'd-actions')
-    ;['bind', 'rebind', 'unbind'].forEach(function (act) {
-      var btn = el('button', 'd-btn', act === 'bind' ? '绑定' : (act === 'rebind' ? '改绑' : '解绑'))
-      btn.type = 'button'
-      btn.addEventListener('click', function () { bindingAction(act) })
-      bindActions.appendChild(btn)
-    })
+    if (S.viewMode === 'view') {
+      sb.appendChild(el('div', 'dw-note', '查看模式（只读）不提供写操作：绑定/改绑/解绑入口不可用。'))
+    } else {
+      ;['bind', 'rebind', 'unbind'].forEach(function (act) {
+        var btn = el('button', 'd-btn', act === 'bind' ? '绑定' : (act === 'rebind' ? '改绑' : '解绑'))
+        btn.type = 'button'
+        btn.addEventListener('click', function () { bindingAction(act) })
+        bindActions.appendChild(btn)
+      })
+    }
     var refreshBtn = el('button', 'd-btn', '刷新状态')
     refreshBtn.type = 'button'
     refreshBtn.addEventListener('click', async function () {
@@ -1261,26 +1309,32 @@
     var pm = el('div', 'dw-sec')
     pm.appendChild(el('h4', '', '人物管理（当前空间）'))
     if (S.spaceId) {
-      var addP = el('button', 'd-btn', '+ 创建人物')
-      addP.type = 'button'
-      addP.addEventListener('click', openPersonCreateForm)
-      pm.appendChild(addP)
+      if (S.viewMode === 'view') {
+        pm.appendChild(el('div', 'dw-note', '查看模式（只读）不提供写操作：创建人物与改名/别名入口不可用，人物历史仍可查看。'))
+      } else {
+        var addP = el('button', 'd-btn', '+ 创建人物')
+        addP.type = 'button'
+        addP.addEventListener('click', openPersonCreateForm)
+        pm.appendChild(addP)
+      }
       if (S.people.length) {
         S.people.forEach(function (person) {
           var prow = el('div', 'dw-plugin')
           prow.appendChild(el('b', '', person.displayName))
           prow.appendChild(el('span', 'st', 'r' + (person.revision || 0)))
-          var edit = el('button', 'd-btn', '改名/别名')
-          edit.type = 'button'
-          edit.addEventListener('click', function () { openPersonUpdateForm(person) })
-          prow.appendChild(edit)
+          if (S.viewMode !== 'view') {
+            var edit = el('button', 'd-btn', '改名/别名')
+            edit.type = 'button'
+            edit.addEventListener('click', function () { openPersonUpdateForm(person) })
+            prow.appendChild(edit)
+          }
           var hist = el('button', 'd-btn', '历史')
           hist.type = 'button'
           hist.addEventListener('click', function () { openPersonHistoryForm(person) })
           prow.appendChild(hist)
           pm.appendChild(prow)
         })
-      } else {
+      } else if (S.viewMode !== 'view') {
         pm.appendChild(el('div', 'dw-note', '当前空间暂无人物；创建后可在保存/纠错表单中关联。'))
       }
     } else {
@@ -1450,6 +1504,7 @@
       S.loadState = 'idle'
       S.errorMessage = ''
       S.sessionContext = null
+      S.bindingFacts = null
       S.bindingRevision = null
       S.bindingCreatedAt = null
       S.selectedMessage = null
@@ -1482,7 +1537,7 @@
           sessionId: S.sessionId, lastQueryVia: S.lastQueryVia,
           count: S.nodes.length, memEnabled: S.memEnabled, spaceId: S.spaceId, spaces: S.spaces.length,
           capabilities: S.capabilities, messagePreview: messagePreviewEnabled(),
-          sessionContext: S.sessionContext, bindingRevision: S.bindingRevision,
+          sessionContext: S.sessionContext, bindingFacts: S.bindingFacts, bindingRevision: S.bindingRevision,
           viewMode: S.viewMode, reqEpoch: S.reqEpoch,
           msgPreview: S.msgPreview, selectedMessage: S.selectedMessage }
       },

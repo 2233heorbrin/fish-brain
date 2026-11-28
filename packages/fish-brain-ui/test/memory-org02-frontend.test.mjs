@@ -19,7 +19,20 @@ const IDS = [
   'memSpaceName', 'memEmpty'
 ]
 
-const SESSION = { sessionId: 'sess-1', sessionCreatedAt: '2026-01-01T00:00:00.000Z', cwd: '/x' }
+const SESSION = { sessionId: 'sess-1', sessionCreatedAt: '2026-01-01T00:00:00.000Z', isSeeded: false }
+const BINDING_ACTIVE = {
+  status: 'active', spaceId: 'sp-bound', spaceName: '真实绑定空间', bindingId: 'b-1',
+  revision: 7, boundAt: '2026-01-01T01:00:00.000Z', unboundAt: null, createdAt: '2026-01-01T00:00:00.000Z'
+}
+const BINDING_UNBOUND = {
+  status: 'unbound', spaceId: 'sp-old', spaceName: '历史绑定空间', bindingId: 'b-1',
+  revision: 7, boundAt: '2026-01-01T01:00:00.000Z', unboundAt: '2026-01-02T01:00:00.000Z', createdAt: '2026-01-01T00:00:00.000Z'
+}
+const BINDING_NONE = {
+  status: 'none', spaceId: null, spaceName: null, bindingId: null,
+  revision: 7, boundAt: null, unboundAt: null, createdAt: null
+}
+const contextWith = (binding) => ({ ok: true, session: SESSION, binding })
 const SPACE = { spaceId: 'sp-1', displayName: '项目甲' }
 const PEOPLE = [
   { person_id: 'p-1', display_name: '张三', revision: 1 },
@@ -41,7 +54,7 @@ function defaultRoutes(overrides = {}) {
   const routes = Object.assign({
     'GET /capabilities': { ok: true, enabled: true, session: { available: true, messagePreview: true, remoteAccess: true } },
     'GET /spaces': { ok: true, spaces: [SPACE] },
-    'GET /session/context': { ok: true, session: SESSION },
+    'GET /session/context': contextWith(BINDING_ACTIVE),
     'GET /revision': { ok: true, revision: 7 },
     'POST /query': { ok: true, items: [{ memory: MEM_ROW, source: {} }], facets: {} },
     'GET /query': { ok: true, items: [{ memory: MEM_ROW, source: {} }], facets: {} },
@@ -59,8 +72,8 @@ function defaultRoutes(overrides = {}) {
     'GET /people/history': { ok: true, history: [{ displayName: '张三', revision: 1, recordedAt: '2026-01-01T00:00:00.000Z' }] },
     'POST /save': { ok: true, status: 'saved' },
     'POST /session/save': { ok: true, status: 'saved' },
-    'POST /correct': { ok: true, status: 'corrected' },
-    'POST /session/correct': { ok: true, status: 'corrected' }
+    'POST /correct': { ok: true, status: 'corrected', memory: { revision: 2 } },
+    'POST /session/correct': { ok: true, status: 'corrected', memory: { revision: 2 } }
   }, overrides)
   return routes
 }
@@ -106,6 +119,16 @@ function allText(root) {
   walk(root)
   return out.join(' | ')
 }
+function kvValue(root, key, collectNodes) {
+  const row = collectNodes(root, 'DIV').find((n) => n.classes.has('dw-kv') &&
+    collectNodes(n, 'SPAN').some((s) => s.classes.has('k') && s.textContent === key))
+  if (!row) return ''
+  const value = collectNodes(row, 'SPAN').find((s) => s.classes.has('v'))
+  return value ? value.textContent : ''
+}
+function drawerButtonTexts(root, collectNodes) {
+  return collectNodes(root, 'BUTTON').map((b) => b.textContent)
+}
 
 // ---------- 会话与绑定 ----------
 
@@ -129,6 +152,8 @@ test('[收口] 抽屉展示会话与绑定状态，bind/rebind/unbind 带 expect
   assert.ok(drawerText.includes('会话与绑定'), '抽屉应含会话与绑定区')
   assert.ok(drawerText.includes('sess-1'), '抽屉应显示当前会话')
   assert.ok(drawerText.includes('r7'), '抽屉应显示绑定修订')
+  assert.ok(drawerText.includes('本地项目空间：项目甲'), '查看范围仍显示当前本地空间')
+  assert.equal(kvValue(ui.byId.get('memDrawer'), '绑定空间', ui.collect), '真实绑定空间（已绑定）', '绑定空间必须取服务端 binding 事实')
 
   await ui.probe.bindingAction('bind')
   await delay(0)
@@ -173,6 +198,35 @@ test('[收口] 绑定版本冲突给出可读提示，不抛异常且不覆盖 r
   assert.ok(String(toast.textContent).includes('冲突'), '应给出可读冲突提示')
 })
 
+test('[收口] 绑定事实三态渲染，刷新按钮重拉 context 且查看范围不冒充绑定', async () => {
+  let mode = 'active'
+  const ui = loadMemory({
+    'GET /session/context': () => contextWith(mode === 'active' ? BINDING_ACTIVE : (mode === 'unbound' ? BINDING_UNBOUND : BINDING_NONE))
+  })
+  await delay(30)
+  await ui.probe.chooseSource('local', 'sp-1', '项目甲')
+  ui.byId.get('memManage').dispatch('click')
+  await delay(0)
+  const dw = ui.byId.get('memDrawer')
+  assert.equal(kvValue(dw, '绑定空间', ui.collect), '真实绑定空间（已绑定）')
+  assert.equal(kvValue(dw, '绑定修订', ui.collect), 'r7')
+  assert.ok(allText(dw).includes('本地项目空间：项目甲'), '查看范围继续显示当前本地空间')
+  assert.ok(!kvValue(dw, '绑定空间', ui.collect).includes('项目甲'), '当前查看空间不得显示为绑定空间')
+
+  const before = ui.calls.filter((c) => c.path === '/session/context').length
+  mode = 'unbound'
+  findButton(dw, '刷新状态', ui.collect).dispatch('click')
+  await delay(20)
+  assert.ok(ui.calls.filter((c) => c.path === '/session/context').length > before, '刷新状态应重拉 /session/context')
+  assert.equal(kvValue(dw, '绑定空间', ui.collect), '历史绑定空间 · 已解绑（非当前有效绑定）')
+
+  mode = 'none'
+  findButton(dw, '刷新状态', ui.collect).dispatch('click')
+  await delay(20)
+  assert.equal(kvValue(dw, '绑定空间', ui.collect), '未绑定')
+  assert.equal(ui.probe.state.bindingFacts.status, 'none')
+})
+
 // ---------- space-view 只读浏览 ----------
 
 test('[收口] 查看模式（只读）：走 /view/list 且拦截所有写请求', async () => {
@@ -191,6 +245,32 @@ test('[收口] 查看模式（只读）：走 /view/list 且拦截所有写请�
   const writes = ui.calls.filter((c) => c.method === 'POST')
   assert.equal(writes.length, 0, '只读模式下保存/纠错不得发起任何写请求')
   assert.ok(!findButton(ui.byId.get('mem'), '保存', ui.collect), '只读模式不应渲染保存按钮')
+})
+
+test('[收口] 只读抽屉隐藏全部写按钮，绑定/人物写入口直调也零 POST', async () => {
+  const ui = loadMemory()
+  await delay(20)
+  await ui.probe.chooseSource('local', 'sp-1', '项目甲', { view: true })
+  await delay(20)
+  ui.byId.get('memManage').dispatch('click')
+  await delay(0)
+  const dw = ui.byId.get('memDrawer')
+  const labels = drawerButtonTexts(dw, ui.collect)
+  assert.ok(!labels.includes('绑定'), '只读抽屉不应有绑定按钮')
+  assert.ok(!labels.includes('改绑'), '只读抽屉不应有改绑按钮')
+  assert.ok(!labels.includes('解绑'), '只读抽屉不应有解绑按钮')
+  assert.ok(!labels.includes('+ 创建人物'), '只读抽屉不应有创建人物按钮')
+  assert.ok(!labels.includes('改名/别名'), '只读抽屉不应有改名/别名按钮')
+  assert.ok(labels.includes('历史'), '只读人物历史按钮保留')
+  assert.ok(allText(dw).includes('查看模式（只读）不提供写操作'))
+
+  ui.calls.length = 0
+  await ui.probe.bindingAction('bind')
+  ui.probe.openPersonCreateForm()
+  ui.probe.openPersonUpdateForm({ personId: 'p-1', displayName: '张三', revision: 1 })
+  await delay(20)
+  const writes = ui.calls.filter((c) => c.method === 'POST')
+  assert.equal(writes.length, 0, '只读模式即使表单被别处触发也不得产生 POST')
 })
 
 test('[收口] 只读模式下设置可写视图被拒绝；改回管理态恢复写', async () => {
@@ -340,6 +420,61 @@ test('[收口] 无 preview 能力：隐藏选择入口，保存走 /save 且无 
   const saveCall = ui.calls.filter((c) => c.path === '/save').pop()
   assert.ok(saveCall)
   assert.ok(!saveCall.body.source.sourceRef, '手工来源不应带 sourceRef')
+})
+
+test('[收口] 纠错选中 assistant 消息：kind=system_extracted，走 /session/correct 读到 r2', async () => {
+  const ui = loadMemory()
+  await delay(30)
+  await ui.probe.chooseSource('local', 'sp-1', '项目甲')
+  await delay(20)
+  ui.probe.openCorrection({ id: 'm-1', titleZh: '甲记录', _m: MEM_ROW })
+  await delay(0)
+  const root = ui.byId.get('mem')
+  const modalBox = ui.collect(root, '.mem-modal-box')[0]
+  assert.ok(modalBox, '应渲染纠错表单')
+  const selects = ui.collect(modalBox, 'SELECT')
+  assert.equal(selects.length, 2, '人物选择与来源性质选择应同时存在')
+  const kindSelect = selects[1]
+  assert.equal(kindSelect.value, 'user_stated', '原记忆为 user_stated 时保持默认')
+
+  findButton(modalBox, '从当前会话选择消息', ui.collect).dispatch('click')
+  await delay(30)
+  const rows = ui.collect(root, 'BUTTON').filter((b) => b.classes.has('mem-msg-item'))
+  const assistantRow = rows.find((b) => allText(b).includes('assistant'))
+  assert.ok(assistantRow, '应能选中 assistant 消息')
+  assistantRow.dispatch('click')
+  await delay(0)
+  assert.equal(kindSelect.value, 'system_extracted', '助手消息不作为用户陈述')
+
+  ui.calls.length = 0
+  findButton(modalBox, '确认纠错', ui.collect).dispatch('click')
+  await delay(30)
+  const correctCall = ui.calls.filter((c) => c.path === '/session/correct').pop()
+  assert.ok(correctCall, '选消息纠错应走 /session/correct')
+  assert.equal(correctCall.body.source.kind, 'system_extracted')
+  assert.equal(correctCall.body.source.sourceRef.role, 'assistant')
+  assert.equal(correctCall.body.source.text, '真实助手原文')
+  assert.ok(ui.byId.get('memToast').textContent.includes('r2'), '服务端返回 revision=2 应显示为 r2')
+})
+
+test('[收口] 手动来源纠错保持 user_stated 并走 /correct', async () => {
+  const ui = loadMemory()
+  await delay(30)
+  await ui.probe.chooseSource('local', 'sp-1', '项目甲')
+  await delay(20)
+  ui.probe.openCorrection({ id: 'm-1', titleZh: '甲记录', _m: MEM_ROW })
+  await delay(0)
+  const modalBox = ui.collect(ui.byId.get('mem'), '.mem-modal-box')[0]
+  const kindSelect = ui.collect(modalBox, 'SELECT')[1]
+  assert.equal(kindSelect.value, 'user_stated')
+
+  ui.calls.length = 0
+  findButton(modalBox, '确认纠错', ui.collect).dispatch('click')
+  await delay(30)
+  const correctCall = ui.calls.filter((c) => c.path === '/correct').pop()
+  assert.ok(correctCall, '手工来源纠错应走 /correct')
+  assert.equal(correctCall.body.source.kind, 'user_stated')
+  assert.ok(!correctCall.body.source.sourceRef, '手工来源不应带 sourceRef')
 })
 
 // ---------- 请求代际保护 ----------
