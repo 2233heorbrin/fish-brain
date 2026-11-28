@@ -105,10 +105,14 @@ window.__ModuleLoader__.load({
       const epochRef = React.useRef(0)
       const openView = props && props.openView
       /* 会话 id 来自宿主注入的 props 或 ViewBridge 最新值；只用于消息校验与同步，
-         不作为浏览器侧的身份证明。 */
-      const sessionId = (props && props.sessionId) || bridgeRef.sessionId || null
-      const sessionIdRef = React.useRef(sessionId)
-      sessionIdRef.current = sessionId
+         不作为浏览器侧的身份证明。
+         优先级：显式 props.sessionId > 桥接最新值 > null。显式值随本组件渲染刷新；
+         桥接值由独立 root 的 ViewBridge 直接写入 bridgeRef，本组件未必随它重渲染，
+         所以发送与校验时都实时再解析，不能只用渲染那一次的快照。 */
+      const sessionIdRef = React.useRef(props && props.sessionId)
+      sessionIdRef.current = props && props.sessionId
+      const resolveSessionId = () => sessionIdRef.current || bridgeRef.sessionId || null
+      const sessionId = resolveSessionId()
 
       React.useEffect(() => {
         if (typeof openView === 'function') seat.openView = openView
@@ -123,7 +127,9 @@ window.__ModuleLoader__.load({
           if (msg.type !== 'fish-brain:navigate') return
           /* 携带旧会话 id 或旧纪元的迟到响应不得覆盖当前视图。 */
           const msgSession = (msg.sessionId === undefined || msg.sessionId === null) ? null : String(msg.sessionId)
-          const expected = sessionIdRef.current ? String(sessionIdRef.current) : null
+          /* 实时解析当前期望会话：独立 root 下桥接值可能已变而本组件未重渲染。 */
+          const currentSession = resolveSessionId()
+          const expected = currentSession ? String(currentSession) : null
           if (msgSession !== expected) return
           if (msg.epoch !== undefined && Number(msg.epoch) < epochRef.current) return
           const target = msg.view || 'chat'
@@ -202,10 +208,13 @@ window.__ModuleLoader__.load({
             const f = frameRef.current
             if (!f || !f.contentWindow) return
             epochRef.current += 1
+            /* 发送瞬间取最新会话：显式 props 优先，否则走 ViewBridge 写入的
+               bridgeRef.sessionId。独立 root 下 Workspace 不重渲染也能同步 A→B→null。 */
+            const toSend = resolveSessionId()
             try {
               f.contentWindow.postMessage({
                 type: 'fish-brain:session',
-                sessionId: sessionIdRef.current,
+                sessionId: toSend,
                 epoch: epochRef.current
               }, window.location.origin)
             } catch (_) {}
