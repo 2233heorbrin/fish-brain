@@ -106,12 +106,25 @@ window.__ModuleLoader__.load({
       const openView = props && props.openView
       /* 会话 id 来自宿主注入的 props 或 ViewBridge 最新值；只用于消息校验与同步，
          不作为浏览器侧的身份证明。
-         优先级：显式 props.sessionId > 桥接最新值 > null。显式值随本组件渲染刷新；
-         桥接值由独立 root 的 ViewBridge 直接写入 bridgeRef，本组件未必随它重渲染，
-         所以发送与校验时都实时再解析，不能只用渲染那一次的快照。 */
+         优先级：显式 props.sessionId（含 null，代表清空）> 桥接最新值 > null。
+         「是否显式提供」按 props 是否真的带 sessionId 字段且值非 undefined 判定，
+         不按值真假：显式 null 必须原样作为 null 传递，不能被 || 当成「未提供」
+         而回退到桥接旧会话；只有未提供时才读 bridgeRef.sessionId。
+         显式值随本组件渲染刷新；桥接值由独立 root 的 ViewBridge 直接写入
+         bridgeRef，本组件未必随它重渲染，所以发送与校验时都实时再解析，
+         不能只用渲染那一次的快照。 */
       const sessionIdRef = React.useRef(props && props.sessionId)
       sessionIdRef.current = props && props.sessionId
-      const resolveSessionId = () => sessionIdRef.current || bridgeRef.sessionId || null
+      const hasExplicitSession = !!(props && Object.prototype.hasOwnProperty.call(props, 'sessionId') && props.sessionId !== undefined)
+      const explicitRef = React.useRef(hasExplicitSession)
+      explicitRef.current = hasExplicitSession
+      const resolveSessionId = () => {
+        if (explicitRef.current) {
+          const v = sessionIdRef.current
+          return (v === undefined || v === null) ? null : v
+        }
+        return bridgeRef.sessionId || null
+      }
       const sessionId = resolveSessionId()
 
       React.useEffect(() => {

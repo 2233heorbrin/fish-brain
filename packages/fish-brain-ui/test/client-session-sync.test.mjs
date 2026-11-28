@@ -192,6 +192,66 @@ test('[父组件同步] 显式 props.sessionId 优先于 bridgeRef', () => {
   assert.equal(p.msg.sessionId, 'explicit-A', '显式 props 会话不应被桥接变化干扰')
 })
 
+test('[显式空会话] 桥接旧 A + 显式 props.sessionId=null 必须以 null 发送并用于导航核对', () => {
+  const app = loadClient()
+  const bridgeA = app.render(app.ViewBridge, { sessionId: 'synthetic-A', actions: {} })
+  app.commit(bridgeA)                             // bridgeRef = 'synthetic-A'（此时尚无 Workspace，send 未登记，无 post）
+
+  let opens = 0
+  app.posted.length = 0
+  const ws = mountWorkspace(app, { sessionId: null, openView(v) { if (v === 'chat') opens++ } })
+  const sent = lastSessionPost(app)
+  assert.ok(sent, '显式 null 仍须触发一次会话同步')
+  assert.equal(sent.msg.sessionId, null, '显式 null 必须原样作为 null，不得回退桥接旧 A')
+
+  /* 显式 null 下导航期望值是 null：旧 A 导航拒绝，null 导航接受。 */
+  const frame = ws.refs[1].current
+  const onMessage = app.listeners.get('message')
+  const nav = (sessionId, epoch) => onMessage({
+    origin: ORIGIN,
+    source: frame.contentWindow,
+    data: { type: 'fish-brain:navigate', view: 'chat', sessionId, epoch }
+  })
+  nav('synthetic-A', 999999)
+  assert.equal(opens, 0, '显式空会话下旧桥接 A 的导航不得触发返回')
+  nav(null, 999999)
+  assert.equal(opens, 1, '显式空会话下 null 导航应触发返回')
+
+  /* 显式 null 之后桥接再变，仍不得改写显式值。 */
+  app.posted.length = 0
+  const bridgeB = app.render(app.ViewBridge, { sessionId: 'synthetic-B', actions: {} })
+  app.commit(bridgeB)
+  assert.equal(lastSessionPost(app).msg.sessionId, null, '显式 null 不应被桥接更新覆盖')
+})
+
+test('[显式空会话] props 未提供（字段缺失 / undefined / props 本身缺失）才回退桥接最新值', () => {
+  /* {}：无 sessionId 字段 */
+  const app1 = loadClient()
+  mountWorkspace(app1, {})
+  const b1 = app1.render(app1.ViewBridge, { sessionId: 'synthetic-A', actions: {} })
+  app1.commit(b1)
+  assert.equal(lastSessionPost(app1).msg.sessionId, 'synthetic-A')
+  app1.posted.length = 0
+  const b2 = app1.render(app1.ViewBridge, { sessionId: 'synthetic-B', actions: {} })
+  app1.commit(b2)
+  assert.equal(lastSessionPost(app1).msg.sessionId, 'synthetic-B', '未提供 props.sessionId 时必须读桥接最新值')
+
+  /* 显式传入 undefined：按「未提供」处理，回退桥接 */
+  const app2 = loadClient()
+  mountWorkspace(app2, { sessionId: undefined })
+  const c1 = app2.render(app2.ViewBridge, { sessionId: 'bridge-X', actions: {} })
+  app2.commit(c1)
+  assert.equal(lastSessionPost(app2).msg.sessionId, 'bridge-X', 'sessionId:undefined 应回退桥接')
+
+  /* props 本身缺失 */
+  const app3 = loadClient()
+  const ws3 = mountWorkspace(app3, undefined)
+  assert.ok(ws3)
+  const c2 = app3.render(app3.ViewBridge, { sessionId: 'bridge-Y', actions: {} })
+  app3.commit(c2)
+  assert.equal(lastSessionPost(app3).msg.sessionId, 'bridge-Y', 'props 本身缺失时应回退桥接')
+})
+
 test('[父组件同步] 旧会话 / 旧 epoch 导航被拒绝，当前会话新 epoch 导航触发返回', () => {
   const app = loadClient()
   let opens = 0
