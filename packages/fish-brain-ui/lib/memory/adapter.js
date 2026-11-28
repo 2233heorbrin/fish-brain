@@ -146,15 +146,44 @@ function sessionQueryFromContext(ctx, config) {
   }
 }
 
+// rc.5 SessionHeader.createdAt is a non-negative safe-integer Unix epoch in
+// milliseconds (see @deepseek-ai/dsh-session types). Memory identity and the
+// storage schema speak ISO strings, so normalize ONLY at this host boundary.
+// A valid millisecond number becomes its exact ISO instant; 0 is a legitimate
+// epoch value and must not be dropped by truthiness. A genuine ISO string is
+// preserved verbatim so existing sessionKeys/bindings stay stable. Anything
+// else (NaN, Infinity, negatives, out-of-Date-range numbers, numeric strings,
+// non-ISO strings, null/undefined) yields null and cannot form a trusted
+// session identity. core.sessionIdentity stays strict.
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
+
+function normalizeHostTime(value) {
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 0) return null
+    const date = new Date(value)
+    if (!Number.isFinite(date.getTime())) return null
+    return date.toISOString()
+  }
+  if (typeof value === 'string' && ISO_TIMESTAMP_RE.test(value) && Number.isFinite(Date.parse(value))) {
+    return value
+  }
+  return null
+}
+
 function sessionRecordIdentity(record) {
   if (!record) return null
   const header = record.header || record.session || record
   const sessionId = header.id || header.sessionId || record.sessionId
-  const sessionCreatedAt = header.createdAt || record.createdAt
-  if (!sessionId || !sessionCreatedAt) return null
+  // Prefer the authoritative header value; only fall back when it is absent.
+  // Do not let an invalid header value be masked by a record-level fallback.
+  const rawCreatedAt = header.createdAt !== undefined && header.createdAt !== null
+    ? header.createdAt
+    : record.createdAt
+  const sessionCreatedAt = normalizeHostTime(rawCreatedAt)
+  if (!sessionId || sessionCreatedAt === null) return null
   return {
     sessionId: String(sessionId),
-    sessionCreatedAt: String(sessionCreatedAt),
+    sessionCreatedAt,
     cwd: header.cwd || null,
     parentSession: header.parentSession || null,
     delegationDepth: header.delegationDepth ?? 0,
