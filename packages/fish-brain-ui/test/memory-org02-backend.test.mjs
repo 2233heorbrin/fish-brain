@@ -1621,3 +1621,151 @@ test('[收口3d] management 可信调用方可读绑定事实，sessionId 不匹
     await rmEventually(root)
   }
 })
+
+// --- Cordis 可选服务接线：严格的容器夹具 -----------------------------------
+// childCtx 用 Proxy 复刻真实 Cordis 的代理语义：只声明该 inject 列表内的服务名，
+// 读取任何未声明属性抛 `cannot get property "..." without inject`。这样旧实现
+// （从 sessionQuery 的 childCtx 读 remoteAccess）会在这里真实抛错，而读取各自
+// 声明上下文的新实现不会。服务值取自共享 services，读取时求值，支持晚到/撤下/
+// 重注入；adapter.js 本身使用仓库真实模块。
+function makeStrictCtx() {
+  const routes = new Map()
+  const effectDisposers = []
+  const fiberDisposeCalls = []
+  const services = { sessionQuery: null, remoteAccess: null }
+  const ctx = {
+    connection: {
+      fetch: {
+        register: (route) => {
+          routes.set(route.path, route)
+          return () => routes.delete(route.path)
+        }
+      }
+    },
+    effect: (fn) => {
+      const disposer = fn()
+      effectDisposers.push(disposer)
+      return () => {}
+    },
+    // ctx.get 是安全读：缺席返回 undefined，绝不因未声明而抛错。
+    get: (name) => {
+      if (name === 'sessionQuery') return services.sessionQuery || undefined
+      if (name === 'remoteAccess') return services.remoteAccess || undefined
+      return undefined
+    },
+    inject: (names, callback) => {
+      const declared = new Set(names)
+      const childCtx = new Proxy({}, {
+        get(_target, prop) {
+          if (typeof prop !== 'string') return undefined
+          if (!declared.has(prop)) throw new Error(`cannot get property "${prop}" without inject`)
+          return services[prop] || undefined
+        }
+      })
+      callback(childCtx)
+      const fiber = { dispose: () => { fiberDisposeCalls.push([...names]) } }
+      return fiber
+    }
+  }
+  return {
+    ctx, routes, fiberDisposeCalls,
+    setService: (name, value) => { services[name] = value },
+    call: async (path, { method = 'GET', body, query = {} } = {}) => {
+      const registered = routes.get(BASE + path)
+      if (!registered) throw new Error(`route not registered: ${BASE}${path}`)
+      const url = new URL(`http://127.0.0.1${BASE}${path}`)
+      for (const [key, value] of Object.entries(query)) url.searchParams.set(key, String(value))
+      const requestHeaders = {}
+      if (body !== undefined) requestHeaders['content-type'] = 'application/json'
+      const response = await registered.fetch(new Request(url, {
+        method, headers: requestHeaders,
+        body: body === undefined ? undefined : JSON.stringify(body)
+      }))
+      const text = await response.text()
+      let json = null
+      try { json = text ? JSON.parse(text) : null } catch { json = null }
+      return { status: response.status, json }
+    },
+    dispose: async () => {
+      for (const disposer of effectDisposers) {
+        if (typeof disposer === 'function') await disposer()
+      }
+    }
+  }
+}
+
+test('[cordis接线1] 严格容器下 remoteAccess 与 sessionQuery 注入上下文分离，缺 remoteAccess 时 capabilities 不抛错且 management 正常', async () => {
+  const root = await tempRoot('memorg02-cordis1-')
+  const host = makeStrictCtx()
+  applyMemoryApi(host.ctx, { enabled: true, dataRoot: root })
+  try {
+    // 两服务都缺：capabilities 正常，session 不可用，management 可写。
+    const absent = await host.call('/capabilities')
+    assert.equal(absent.status, 200)
+    assert.equal(absent.json.session.available, false)
+    assert.equal(absent.json.session.remoteAccess, false)
+    const created = await host.call('/spaces/create', {
+      method: 'POST',
+      body: { ref: { category: 'project', projectKey: 'cordis-sep', displayName: '分离验证' } }
+    })
+    assert.equal(created.status, 200, JSON.stringify(created.json))
+
+    // 只注入 sessionQuery、缺 remoteAccess：这正是旧实现会从 sessionQuery 的
+    // childCtx 读 remoteAccess 并抛 cannot get property 的确切场景。新实现降级
+    // remoteAccess=false，capabilities 不抛错，session 变为 available。
+    host.setService('sessionQuery', syntheticQuery())
+    const queryOnly = await host.call('/capabilities')
+    assert.equal(queryOnly.status, 200)
+    assert.equal(queryOnly.json.session.available, true)
+    assert.equal(queryOnly.json.session.remoteAccess, false)
+
+    // 再注入 remoteAccess：两路各自独立生效，management 仍正常。
+    host.setService('remoteAccess', { kind: 'test-remote' })
+    const both = await host.call('/capabilities')
+    assert.equal(both.status, 200)
+    assert.equal(both.json.session.available, true)
+    assert.equal(both.json.session.remoteAccess, true)
+    const listed = await host.call('/spaces')
+    assert.equal(listed.status, 200)
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+})
+
+test('[cordis接线2] 严格容器下 sessionQuery 晚到/撤下/重注入 live 生效，不缓存服务值', async () => {
+  const root = await tempRoot('memorg02-cordis2-')
+  const host = makeStrictCtx()
+  applyMemoryApi(host.ctx, { enabled: true, dataRoot: root })
+  const available = async () => (await host.call('/capabilities')).json.session.available
+  try {
+    assert.equal(await available(), false, '初始无服务')
+    host.setService('sessionQuery', syntheticQuery())
+    assert.equal(await available(), true, '晚到注入生效')
+    host.setService('sessionQuery', null)
+    assert.equal(await available(), false, '撤下生效')
+    host.setService('sessionQuery', syntheticQuery())
+    assert.equal(await available(), true, '重新注入生效')
+    const listed = await host.call('/spaces')
+    assert.equal(listed.status, 200, 'management 全程可用')
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+})
+
+test('[cordis接线3] 严格容器 dispose 清理全部 inject fiber 与路由', async () => {
+  const root = await tempRoot('memorg02-cordis3-')
+  const host = makeStrictCtx()
+  applyMemoryApi(host.ctx, { enabled: true, dataRoot: root })
+  try {
+    assert.ok(host.routes.size > 0, 'apply 后已注册路由')
+  } finally {
+    await host.dispose()
+  }
+  assert.equal(host.routes.size, 0, 'dispose 后路由清零')
+  assert.equal(host.fiberDisposeCalls.length, 2, '两个 inject fiber 均被清理')
+  assert.ok(host.fiberDisposeCalls.some((names) => names.includes('sessionQuery')))
+  assert.ok(host.fiberDisposeCalls.some((names) => names.includes('remoteAccess')))
+  await rmEventually(root)
+})

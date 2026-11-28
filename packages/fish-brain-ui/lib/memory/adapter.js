@@ -99,6 +99,14 @@ async function trustedCaller(config, request, suffix) {
 
 // Live accessor: the host may inject sessionQuery after apply(), replace it on
 // Fiber restart, or withdraw it. Never cache the service value itself.
+//
+// Each optional service is declared through its OWN inject fiber. A real Cordis
+// child context only declares the names in that inject list: reading any other
+// property goes through the proxy and throws `cannot get property "..." without
+// inject`. Therefore the two contexts must be kept separate and a getter must
+// only ever read the property that its own child context declared. Reading
+// remoteAccess off the sessionQuery child context (or the other way round) is
+// exactly the bug this replaces.
 function sessionQueryFromContext(ctx, config) {
   const disposers = []
   if (config.sessionQuery) {
@@ -108,20 +116,32 @@ function sessionQueryFromContext(ctx, config) {
       dispose: () => {}
     }
   }
-  let injectedCtx = null
+  let queryCtx = null
+  let accessCtx = null
   if (typeof ctx.inject === 'function') {
-    const queryFiber = ctx.inject(['sessionQuery'], (childCtx) => { injectedCtx = childCtx })
+    const queryFiber = ctx.inject(['sessionQuery'], (childCtx) => { queryCtx = childCtx })
     if (queryFiber && typeof queryFiber.dispose === 'function') disposers.push(() => queryFiber.dispose())
-    const accessFiber = ctx.inject(['remoteAccess'], () => {})
+    const accessFiber = ctx.inject(['remoteAccess'], (childCtx) => { accessCtx = childCtx })
     if (accessFiber && typeof accessFiber.dispose === 'function') disposers.push(() => accessFiber.dispose())
   }
-  const fromContext = (name) => {
-    if (typeof ctx.get !== 'function') return null
-    try { return ctx.get(name) || null } catch { return null }
+  // ctx.get(name) is the safe accessor: it reads the store without the inject
+  // requirement and returns undefined when the provider is absent or inactive.
+  // Prefer it. The declared child context is a fallback for runtimes where the
+  // parent get is unavailable; each getter reads only the property that its own
+  // context declared. Any absence or throw degrades to null so a missing
+  // remoteAccess can never break /capabilities, management reads or writes.
+  const safeGet = (name, declaredCtx) => {
+    if (typeof ctx.get === 'function') {
+      try { const value = ctx.get(name); if (value) return value } catch {}
+    }
+    if (declaredCtx) {
+      try { const value = declaredCtx[name]; if (value) return value } catch {}
+    }
+    return null
   }
   return {
-    get service() { return fromContext('sessionQuery') || injectedCtx?.sessionQuery || null },
-    get remoteAccess() { return config.remoteAccess || fromContext('remoteAccess') || injectedCtx?.remoteAccess || null },
+    get service() { return safeGet('sessionQuery', queryCtx) },
+    get remoteAccess() { return config.remoteAccess || safeGet('remoteAccess', accessCtx) },
     dispose: () => disposers.forEach((fn) => { try { fn() } catch {} })
   }
 }
