@@ -178,6 +178,28 @@ test('[收口] 抽屉展示会话与绑定状态，bind/rebind/unbind 带 expect
   assert.equal(unb.body.expectedCreatedAt, 'c-2')
 })
 
+test('[收口] 绑定写操作成功后重拉 /session/context，解绑后不再显示旧已绑定', async () => {
+  // 回归 lead 真机发现：unbind 成功后若只 renderDrawer，bindingFacts 仍是写前快照，
+  // 抽屉会继续显示“真实绑定空间（已绑定）”。写后必须重拉服务端绑定事实。
+  let status = 'active'
+  const ui = loadMemory({
+    'POST /unbind': () => { status = 'none'; return { ok: true, revision: 10 } },
+    'GET /session/context': () => contextWith(status === 'active' ? BINDING_ACTIVE : BINDING_NONE)
+  })
+  await delay(30)
+  await ui.probe.chooseSource('local', 'sp-1', '项目甲')
+  ui.byId.get('memManage').dispatch('click')
+  await delay(0)
+  const dw = ui.byId.get('memDrawer')
+  assert.equal(kvValue(dw, '绑定空间', ui.collect), '真实绑定空间（已绑定）')
+  const beforeCtx = ui.calls.filter((c) => c.path === '/session/context').length
+  await ui.probe.bindingAction('unbind')
+  await delay(20)
+  assert.ok(ui.calls.filter((c) => c.path === '/session/context').length > beforeCtx, 'unbind 成功后必须重拉 /session/context')
+  assert.equal(ui.probe.state.bindingFacts.status, 'none', '解绑后 bindingFacts 应更新为 none')
+  assert.equal(kvValue(dw, '绑定空间', ui.collect), '未绑定', '解绑后抽屉不得仍显示旧已绑定空间')
+})
+
 test('[收口] 绑定版本冲突给出可读提示，不抛异常且不覆盖 revision', async () => {
   const ui = loadMemory({
     'POST /bind': (ctx) => {

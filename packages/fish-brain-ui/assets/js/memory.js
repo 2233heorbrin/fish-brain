@@ -1137,6 +1137,9 @@
       if (data.binding && data.binding.createdAt) S.bindingCreatedAt = data.binding.createdAt
       if (action === 'unbind') S.bindingCreatedAt = null
       toast(action === 'bind' ? '已绑定当前会话到本空间' : (action === 'rebind' ? '已改绑到本空间' : '已解绑当前会话'))
+      // 写操作改变了真实绑定事实：必须从服务端重拉 /session/context，
+      // 否则抽屉仍展示写前的 bindingFacts（如解绑后还显示“已绑定”）。
+      await loadSessionContext()
       renderDrawer()
     } catch (err) { toast(action + ' 失败：' + String(err.message || err)) }
   }
