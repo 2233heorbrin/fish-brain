@@ -1439,3 +1439,185 @@ test('[修复8] /upgrade states data-root scope and upgraded spaceIds', async ()
     await rmEventually(root)
   }
 })
+
+// --- 收口3: 会话绑定状态事实与解绑后重绑另一空间 ----------------------------
+test('[收口3] 解绑后绑定到另一空间成功，历史 unbound 保留，过期 revision 仍冲突', async () => {
+  const root = await tempRoot('memorg02-close3-')
+  try {
+    const mod = await sqliteModule()
+    const provider = await openProvider({ dataRoot: root, sqliteModule: mod })
+    const service = await createMemoryService(provider)
+    const a = await service.createSpace(admin(), { category: 'project', projectKey: 'close3-a', displayName: 'A空间' })
+    const b = await service.createSpace(admin(), { category: 'project', projectKey: 'close3-b', displayName: 'B空间' })
+    const sid = 'close3-session'
+
+    const bindA = await service.bindSpace(admin(), {
+      spaceId: a.spaceId, sessionId: sid, sessionCreatedAt: T1,
+      createdAt: T1, expectedRevision: service.getRevision()
+    })
+    assert.equal(bindA.result.spaceId, a.spaceId)
+    assert.equal(provider.findBinding(sid, T1).binding.status, 'active')
+
+    const staleRevision = service.getRevision()
+    const unbound = await service.unbindSpace(admin(), {
+      sessionId: sid, sessionCreatedAt: T1,
+      expectedRevision: staleRevision, expectedCreatedAt: bindA.result.binding.createdAt
+    })
+    assert.equal(unbound.result.binding.status, 'unbound')
+
+    // 旧实现用 unbound fallback 误判跨空间冲突；修复后只看 draft 中的 active 绑定。
+    const bindB = await service.bindSpace(admin(), {
+      spaceId: b.spaceId, sessionId: sid, sessionCreatedAt: T1,
+      expectedRevision: service.getRevision()
+    })
+    assert.equal(bindB.result.spaceId, b.spaceId)
+    const active = provider.findBinding(sid, T1)
+    assert.equal(active.spaceId, b.spaceId)
+    assert.equal(active.binding.status, 'active')
+
+    // 历史绑定不删除。
+    const spaceA = provider.getSpace(a.spaceId)
+    assert.equal(spaceA.bindings.length, 1)
+    assert.equal(spaceA.bindings[0].status, 'unbound')
+    assert.ok(spaceA.bindings[0].unboundAt)
+
+    // expectedRevision 语义保留。
+    await expectCode(() => service.bindSpace(admin(), {
+      spaceId: a.spaceId, sessionId: sid, sessionCreatedAt: T1,
+      expectedRevision: staleRevision
+    }), ERROR_CODES.REVISION_CONFLICT)
+
+    provider.close()
+  } finally {
+    await rmEventually(root)
+  }
+})
+
+test('[收口3b] 多次往返后单一 active 绑定，unbound 复用，重开 provider 读回持久', async () => {
+  const root = await tempRoot('memorg02-close3b-')
+  try {
+    const mod = await sqliteModule()
+    let provider = await openProvider({ dataRoot: root, sqliteModule: mod })
+    let service = await createMemoryService(provider)
+    const a = await service.createSpace(admin(), { category: 'project', projectKey: 'close3b-a', displayName: 'A' })
+    const b = await service.createSpace(admin(), { category: 'project', projectKey: 'close3b-b', displayName: 'B' })
+    const sid = 'close3b-session'
+    const activeCount = () => provider.listSpaces()
+      .reduce((count, space) => count + space.bindings.filter((binding) => binding.status === 'active').length, 0)
+
+    await service.bindSpace(admin(), { spaceId: a.spaceId, sessionId: sid, sessionCreatedAt: T1, expectedRevision: service.getRevision() })
+    assert.equal(activeCount(), 1)
+    await service.rebindSpace(admin(), { spaceId: b.spaceId, sessionId: sid, sessionCreatedAt: T1, expectedRevision: service.getRevision() })
+    assert.equal(activeCount(), 1)
+    await service.rebindSpace(admin(), { spaceId: a.spaceId, sessionId: sid, sessionCreatedAt: T1, expectedRevision: service.getRevision() })
+    assert.equal(activeCount(), 1)
+
+    const bUnbound = provider.getSpace(b.spaceId).bindings.find((binding) => binding.status === 'unbound')
+    assert.ok(bUnbound, 'B 应有 rebind 留下的历史 unbound 绑定')
+    await service.unbindSpace(admin(), { sessionId: sid, sessionCreatedAt: T1, expectedRevision: service.getRevision() })
+    assert.equal(activeCount(), 0)
+
+    const reused = await service.bindSpace(admin(), {
+      spaceId: b.spaceId, sessionId: sid, sessionCreatedAt: T1, expectedRevision: service.getRevision()
+    })
+    assert.equal(reused.result.binding.bindingId, bUnbound.bindingId, '应复用 B 的 unbound 绑定并置 active')
+    assert.equal(reused.result.binding.status, 'active')
+    assert.equal(activeCount(), 1)
+
+    provider.close()
+    provider = await openProvider({ dataRoot: root, sqliteModule: mod })
+    service = await createMemoryService(provider)
+    assert.equal(activeCount(), 1)
+    const reopened = provider.findBinding(sid, T1)
+    assert.equal(reopened.spaceId, b.spaceId)
+    assert.equal(reopened.binding.status, 'active')
+    provider.close()
+  } finally {
+    await rmEventually(root)
+  }
+})
+
+test('[收口3c] /session/context 三态绑定事实正确且不含绝对路径', async () => {
+  const root = await tempRoot('memorg02-close3c-')
+  const query = syntheticQuery([
+    syntheticSession({ header: { id: 'ctx-session', createdAt: T1, cwd: 'D:/NEVER-EXPOSE/PATH' } })
+  ])
+  const host = makeHost({ config: { enabled: true, dataRoot: root, sessionQuery: query } })
+  try {
+    const service = await host.api.getService()
+    const space = await service.createSpace(admin(), {
+      category: 'project', projectKey: 'close3c-space', displayName: '上下文空间'
+    })
+    const sid = 'ctx-session'
+
+    let res = await host.call('/session/context', { query: { sessionId: sid } })
+    assert.equal(res.status, 200, JSON.stringify(res.json))
+    assert.equal(res.json.session.sessionId, sid)
+    assert.equal(res.json.session.sessionCreatedAt, T1)
+    assert.equal(res.json.binding.status, 'none')
+    assert.equal(res.json.binding.spaceId, null)
+    assert.equal(typeof res.json.binding.revision, 'number')
+
+    await service.bindSpace(admin(), {
+      spaceId: space.spaceId, sessionId: sid, sessionCreatedAt: T1,
+      expectedRevision: service.getRevision()
+    })
+    res = await host.call('/session/context', { query: { sessionId: sid } })
+    assert.equal(res.status, 200, JSON.stringify(res.json))
+    assert.equal(res.json.binding.status, 'active')
+    assert.equal(res.json.binding.spaceId, space.spaceId)
+    assert.equal(res.json.binding.spaceName, '上下文空间')
+    assert.ok(res.json.binding.bindingId)
+    assert.ok(res.json.binding.boundAt)
+
+    await service.unbindSpace(admin(), {
+      sessionId: sid, sessionCreatedAt: T1, expectedRevision: service.getRevision()
+    })
+    res = await host.call('/session/context', { query: { sessionId: sid } })
+    assert.equal(res.status, 200, JSON.stringify(res.json))
+    assert.equal(res.json.binding.status, 'unbound')
+    assert.equal(res.json.binding.spaceId, space.spaceId)
+    assert.ok(res.json.binding.unboundAt)
+
+    const serialized = JSON.stringify(res.json)
+    assert.ok(!serialized.includes(root), '响应不得含 dataRoot 绝对路径')
+    assert.ok(!serialized.includes('NEVER-EXPOSE'), '响应不得含会话 cwd 绝对路径')
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+})
+
+test('[收口3d] management 可信调用方可读绑定事实，sessionId 不匹配按 SESSION_NOT_FOUND 拒绝', async () => {
+  const root = await tempRoot('memorg02-close3d-')
+  const host = makeHost({ config: {
+    enabled: true,
+    dataRoot: root,
+    resolveTrustedCaller: async () => ({
+      trusted: true, role: 'owner', ownerId: 'owner', scope: 'management',
+      canManageSpaces: true, allowedSpaces: [],
+      session: {
+        sessionId: 'mgmt-session', sessionCreatedAt: T1,
+        cwd: 'D:/NEVER-EXPOSE-MGMT/PATH', raw: { token: 'do-not-leak' }
+      }
+    })
+  } })
+  try {
+    const res = await host.call('/session/context')
+    assert.equal(res.status, 200, JSON.stringify(res.json))
+    assert.equal(res.json.session.sessionId, 'mgmt-session')
+    assert.equal(res.json.binding.status, 'none')
+    const serialized = JSON.stringify(res.json)
+    assert.ok(!serialized.includes('NEVER-EXPOSE-MGMT'), '响应不得含会话 cwd')
+    assert.ok(!serialized.includes('do-not-leak'), '响应不得含原始会话记录')
+
+    const mismatch = await host.call('/session/context', {
+      headers: { 'x-dsh-session-id': 'different-session' }
+    })
+    assert.equal(mismatch.status, 400)
+    assert.equal(mismatch.json.code, ERROR_CODES.SESSION_NOT_FOUND)
+  } finally {
+    await host.dispose()
+    await rmEventually(root)
+  }
+})

@@ -340,6 +340,61 @@ export async function createMemoryService(provider) {
     })
   }
 
+  // Real binding facts for a trusted caller. Unlike resolveSession() this does
+  // not require an active binding or the session scope: the memory drawer must
+  // be able to show "unbound"/"none" while viewing another space or before any
+  // bind. Only the trusted gate is enforced, and no filesystem path is exposed.
+  // A session identity with a different createdAt yields a different sessionKey
+  // and therefore reads as "none" (no fabricated stale state).
+  function getSessionBindingFacts(caller) {
+    if (!caller || caller.trusted !== true) {
+      fail(ERROR_CODES.SESSION_UNBOUND, 'binding facts require a trusted caller')
+    }
+    const session = caller.session || null
+    if (!session || !session.sessionId || !session.sessionCreatedAt) {
+      fail(ERROR_CODES.SESSION_UNBOUND, 'server-resolved session identity missing')
+    }
+    const identity = sessionIdentity(session.sessionId, session.sessionCreatedAt)
+    const revision = provider.getRevision()
+    let active = null
+    let unbound = null
+    for (const space of provider.listSpaces()) {
+      for (const binding of space.bindings || []) {
+        if (binding.sessionKey !== identity.sessionKey) continue
+        if (binding.status === 'active' && !active) {
+          active = { space, binding }
+        } else if (binding.status === 'unbound') {
+          const at = Date.parse(binding.unboundAt || binding.boundAt || '')
+          const best = unbound ? Date.parse(unbound.binding.unboundAt || unbound.binding.boundAt || '') : NaN
+          if (!unbound || (Number.isFinite(at) && (!Number.isFinite(best) || at > best))) unbound = { space, binding }
+        }
+      }
+    }
+    const chosen = active || unbound
+    if (!chosen) {
+      return {
+        status: 'none',
+        spaceId: null,
+        spaceName: null,
+        bindingId: null,
+        revision,
+        boundAt: null,
+        unboundAt: null,
+        createdAt: null
+      }
+    }
+    return {
+      status: active ? 'active' : 'unbound',
+      spaceId: chosen.space.spaceId,
+      spaceName: chosen.space.displayName || null,
+      bindingId: chosen.binding.bindingId || null,
+      revision,
+      boundAt: chosen.binding.boundAt || null,
+      unboundAt: chosen.binding.unboundAt || null,
+      createdAt: chosen.binding.createdAt || null
+    }
+  }
+
   function assertBindingOwner(caller) {
     assertManagement(caller)
     if (caller.canManageSpaces !== true) {
@@ -429,7 +484,7 @@ export async function createMemoryService(provider) {
     },
     sessionGetMemory, sessionGetHistory, sessionGetSource,
     sessionSaveMemory, sessionCorrectMemory,
-    resolveSession,
+    resolveSession, getSessionBindingFacts,
     bindSpace, rebindSpace, unbindSpace, archiveSpace,
     listPeople, createPerson, updatePerson, getPersonHistory, listTopics
   })

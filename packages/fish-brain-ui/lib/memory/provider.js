@@ -639,14 +639,20 @@ export async function openProvider({ dataRoot, sqliteModule } = {}) {
   async function bindSessionSpace(input) {
     const identity = sessionIdentity(input.sessionId, input.sessionCreatedAt)
     const spaceId = String(input.spaceId || '')
-    const found = findBinding(input.sessionId, input.sessionCreatedAt)
-    if (found && found.spaceId !== spaceId) {
-      fail(ERROR_CODES.REVISION_CONFLICT, 'session already bound to another space; use rebind', {
-        currentSpaceId: found.spaceId,
-        requestedSpaceId: spaceId
-      })
-    }
+    // The cross-space guard runs inside the same serialized registry transaction
+    // that performs the bind, and reads from the draft. A pre-transaction
+    // findBinding() treated historical unbound bindings as a fallback and
+    // wrongly blocked "unbind A -> bind B"; only an active binding on another
+    // space is a real conflict.
     return mutateRegistry(input.expectedRevision, (draft) => {
+      const activeElsewhere = draft.spaces.find((item) => item.spaceId !== spaceId
+        && item.bindings.some((binding) => binding.sessionKey === identity.sessionKey && binding.status === 'active'))
+      if (activeElsewhere) {
+        fail(ERROR_CODES.REVISION_CONFLICT, 'session already bound to another space; use rebind', {
+          currentSpaceId: activeElsewhere.spaceId,
+          requestedSpaceId: spaceId
+        })
+      }
       const space = draft.spaces.find((item) => item.spaceId === spaceId)
       if (!space) fail(ERROR_CODES.SPACE_NOT_FOUND, 'space not found', { spaceId })
       assertSpaceWritable(space)

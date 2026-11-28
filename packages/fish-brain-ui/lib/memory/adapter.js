@@ -507,9 +507,41 @@ export function applyMemoryApi(ctx, config = {}) {
       methods: ['POST'],
       run: async () => fail(ERROR_CODES.SPACE_VIEW_READONLY, 'space-view is read only')
     },
+    // Binding facts for the host-authorized session. The trusted caller may be
+    // in any scope (the drawer must work while unbound or while viewing another
+    // space); only the trusted gate and server-resolved session identity are
+    // required. The identity is sanitized: no cwd / raw host record is returned.
     '/session/context': {
       methods: ['GET', 'HEAD'],
-      run: async (service, caller) => ({ ok: true, session: caller.session || null })
+      run: async (service, caller, query, request, binding) => {
+        if (!caller.trusted) {
+          fail(ERROR_CODES.SESSION_UNBOUND, 'no trusted caller')
+        }
+        const identity = caller.session
+        if (!identity || !identity.sessionId) {
+          fail(ERROR_CODES.SESSION_UNBOUND, 'no resolved host session')
+        }
+        const requestedId = query.sessionId || request.headers.get('x-dsh-session-id')
+        if (requestedId && requestedId !== identity.sessionId) {
+          fail(ERROR_CODES.SESSION_NOT_FOUND, 'requested session does not match the host-authorized session', {
+            sessionId: requestedId
+          })
+        }
+        if (!sessionAllowed(binding.remoteAccess, identity)) {
+          fail(ERROR_CODES.SESSION_NOT_FOUND, 'host remoteAccess denies this session', { sessionId: identity.sessionId })
+        }
+        return {
+          ok: true,
+          session: {
+            sessionId: identity.sessionId,
+            sessionCreatedAt: identity.sessionCreatedAt || null,
+            parentSession: identity.parentSession || null,
+            delegationDepth: identity.delegationDepth ?? 0,
+            isSeeded: Boolean(identity.isSeeded)
+          },
+          binding: await service.getSessionBindingFacts(caller)
+        }
+      }
     },
     // Bounded message preview for the host-authorized session. It reads only
     // the selected session, never the platform-wide corpus, and returns a
