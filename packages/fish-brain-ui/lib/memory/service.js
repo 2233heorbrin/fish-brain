@@ -5,11 +5,40 @@ import {
   ERROR_CODES, fail, computeSourceIdentity, sourceIdempotency, assertExpectedRevision,
   nextRevision, buildMemoryRecord, buildHistoryEntry, filterMemories, memoryFacets,
   normalizeScope, normalizeTopics, normalizePersonRefs, normalizeSourceRef,
-  assertSpaceWritable, sessionIdentity, sha256Hex
+  assertSpaceWritable, sessionIdentity, sha256Hex, MemoryCoreError
 } from './core.js'
+import {
+  planBatch, validateRefinement, buildCandidates, DISTILL_LIMITS
+} from './distill.js'
 
-export async function createMemoryService(provider) {
+// Optional adapters are injected by the trusted host adapter, never by a
+// browser request. sourceAdapter.readEvents({sessionId, sessionCreatedAt,
+// sinceSeq, signal}) -> {events}|events[]. modelAdapter.refine({items,
+// existingContext, signal}) -> {candidates}. Both may be async.
+export async function createMemoryService(provider, options = {}) {
   if (!provider) fail(ERROR_CODES.INVALID_ARGUMENT, 'provider required')
+  const sourceAdapter = options.sourceAdapter || null
+  const modelAdapter = options.modelAdapter || null
+  // Faults are last-known diagnostics, kept in-process (not persisted): a
+  // failed batch never advances the cursor, so a later successful run repairs.
+  const distillFaults = new Map()
+
+  function faultKey(spaceId, sessionKey) {
+    return `${spaceId}\u0000${sessionKey}`
+  }
+
+  function recordFault(spaceId, sessionKey, error) {
+    const entry = {
+      code: error && error.code ? error.code : ERROR_CODES.DISTILL_MODEL_FAILED,
+      message: error && error.message ? error.message : String(error),
+      at: new Date().toISOString()
+    }
+    distillFaults.set(faultKey(spaceId, sessionKey), entry)
+  }
+
+  function clearFault(spaceId, sessionKey) {
+    distillFaults.delete(faultKey(spaceId, sessionKey))
+  }
 
   function scopeOf(caller) {
     return normalizeScope(caller && caller.scope)
@@ -460,6 +489,248 @@ export async function createMemoryService(provider) {
     return provider.read(spaceId, (tx) => tx.listTopics(spaceId))
   }
 
+  // ---- incremental distill -------------------------------------------------
+  // The target space and the source session are fixed once, at the start of a
+  // batch. Async model results are written ONLY into this captured spaceId;
+  // a rebinding that happens mid-flight never redirects a batch.
+  function assertDistillWritable(caller, spaceId) {
+    if (scopeOf(caller) === 'space-view') {
+      fail(ERROR_CODES.SPACE_VIEW_READONLY, 'space-view is read-only for distill', { spaceId })
+    }
+    return assertBound(caller, spaceId)
+  }
+
+  async function assertDistillCapability(spaceId) {
+    if (typeof provider.distillAvailable === 'function' && !(await provider.distillAvailable(spaceId))) {
+      fail(ERROR_CODES.CAPABILITY_DISABLED, 'distill schema is not installed for this space', { spaceId })
+    }
+  }
+
+  function distillReaderScope(caller, spaceId) {
+    // management/view/session can read candidates, but only within a space the
+    // caller is actually bound to. session scope is pinned to its own binding.
+    if (scopeOf(caller) === 'space-view') {
+      assertView(caller, spaceId)
+      return spaceId
+    }
+    if (scopeOf(caller) === 'session') {
+      const resolved = resolveSession(caller, spaceId)
+      return resolved.spaceId
+    }
+    assertBound(caller, spaceId)
+    return spaceId
+  }
+
+  function distillerAdapters() {
+    if (!sourceAdapter || !modelAdapter) {
+      fail(ERROR_CODES.CAPABILITY_DISABLED, 'distill requires an injected sourceAdapter and modelAdapter')
+    }
+    return { sourceAdapter, modelAdapter }
+  }
+
+  async function distillRun(caller, spaceId, input = {}, signal) {
+    assertDistillWritable(caller, spaceId)
+    await assertDistillCapability(spaceId)
+    const adapters = distillerAdapters()
+    if (!input || !input.sessionId || !input.sessionCreatedAt) {
+      fail(ERROR_CODES.DISTILL_SOURCE_INVALID, 'sessionId and sessionCreatedAt are required')
+    }
+    // Validate the session identity shape. The actual event truth (preset,
+    // role, seq, messageId) comes from the injected, host-resolved sourceAdapter.
+    const identity = sessionIdentity(input.sessionId, input.sessionCreatedAt)
+    const targetSpaceId = spaceId // fixed for the whole batch, including async result
+
+    if (signal && signal.aborted) {
+      fail(ERROR_CODES.DISTILL_CANCELLED, 'distill cancelled before start')
+    }
+
+    const progress = await provider.getProgress(targetSpaceId, identity.sessionKey)
+    const sinceSeq = progress ? progress.nextSeq : 0
+    let rawEvents
+    try {
+      rawEvents = await adapters.sourceAdapter.readEvents({
+        spaceId: targetSpaceId,
+        sessionId: identity.sessionId,
+        sessionCreatedAt: identity.sessionCreatedAt,
+        sessionKey: identity.sessionKey,
+        sinceSeq,
+        signal
+      })
+    } catch (error) {
+      recordFault(targetSpaceId, identity.sessionKey, error)
+      if (error && error.code === ERROR_CODES.DISTILL_SOURCE_INVALID) throw error
+      fail(ERROR_CODES.DISTILL_SOURCE_INVALID,
+        'sourceAdapter failed to resolve verified session events',
+        { message: error && error.message ? error.message : String(error) })
+    }
+    if (signal && signal.aborted) {
+      fail(ERROR_CODES.DISTILL_CANCELLED, 'distill cancelled after source read')
+    }
+    const events = Array.isArray(rawEvents) ? rawEvents
+      : (rawEvents && Array.isArray(rawEvents.events) ? rawEvents.events : [])
+    const batch = planBatch({
+      events,
+      sinceSeq,
+      spaceId: targetSpaceId,
+      sessionKey: identity.sessionKey,
+      sessionId: identity.sessionId,
+      sessionCreatedAt: identity.sessionCreatedAt
+    })
+
+    // No new events: an explicit no-op result. The cursor stays where it is
+    // (batch.nextSeq === sinceSeq), and no candidate is written.
+    if (batch.consumed === 0) {
+      clearFault(targetSpaceId, identity.sessionKey)
+      return {
+        status: 'no-op', inserted: 0, skipped: 0,
+        nextSeq: sinceSeq, candidates: []
+      }
+    }
+
+    let result
+    try {
+      result = await adapters.modelAdapter.refine({
+        items: batch.items.map((item) => ({ ...item })),
+        existingContext: await provider.listCandidates(targetSpaceId),
+        signal
+      })
+    } catch (error) {
+      recordFault(targetSpaceId, identity.sessionKey, error)
+      if (error instanceof MemoryCoreError && error.code === ERROR_CODES.DISTILL_CANCELLED) throw error
+      fail(ERROR_CODES.DISTILL_MODEL_FAILED,
+        'modelAdapter failed',
+        { message: error && error.message ? error.message : String(error) })
+    }
+    if (signal && signal.aborted) {
+      fail(ERROR_CODES.DISTILL_CANCELLED, 'distill cancelled after model refine')
+    }
+
+    let validated
+    try {
+      validated = validateRefinement({ result, items: batch.items, batch })
+    } catch (error) {
+      recordFault(targetSpaceId, identity.sessionKey, error)
+      throw error
+    }
+    const candidates = buildCandidates({ validated, batch })
+
+    // Persist candidates and advance the cursor in ONE transaction. A failure
+    // here rolls back both: no partial candidate, no advanced cursor.
+    const inserted = await provider.save(targetSpaceId, (tx) => {
+      let count = 0
+      for (const candidate of candidates) {
+        if (tx.insertCandidate(candidate) > 0) count += 1
+      }
+      tx.advanceProgress(identity.sessionKey, batch.nextSeq, targetSpaceId)
+      return count
+    })
+    clearFault(targetSpaceId, identity.sessionKey)
+    return {
+      status: 'ok',
+      inserted,
+      skipped: batch.skipped.length,
+      nextSeq: batch.nextSeq,
+      candidates: candidates.map((candidate) => candidate.candidateId)
+    }
+  }
+
+  async function distillList(caller, spaceId, status) {
+    const target = distillReaderScope(caller, spaceId)
+    await assertDistillCapability(target)
+    if (status !== undefined && status !== null && status !== '' && !['pending', 'confirmed', 'rejected'].includes(status)) {
+      fail(ERROR_CODES.INVALID_ARGUMENT, 'invalid candidate status', { status })
+    }
+    return provider.listCandidates(target, status || undefined)
+  }
+
+  async function distillConfirm(caller, spaceId, input = {}) {
+    assertDistillWritable(caller, spaceId)
+    await assertDistillCapability(spaceId)
+    if (!input || !input.candidateId) fail(ERROR_CODES.INVALID_ARGUMENT, 'candidateId required')
+    const candidate = await provider.getCandidate(spaceId, input.candidateId)
+    if (!candidate || candidate.spaceId !== spaceId) {
+      fail(ERROR_CODES.CANDIDATE_NOT_FOUND, 'candidate not found in this space', { candidateId: input.candidateId })
+    }
+    if (candidate.status === 'rejected') {
+      fail(ERROR_CODES.CANDIDATE_CONFLICT, 'a rejected candidate cannot be confirmed', { candidateId: candidate.candidateId })
+    }
+    if (candidate.status === 'confirmed' && candidate.confirmedMemoryId) {
+      return { status: 'idempotent', memoryId: candidate.confirmedMemoryId, candidate }
+    }
+
+    const edits = input.edits && typeof input.edits === 'object' ? input.edits : {}
+    const title = edits.title !== undefined ? edits.title : candidate.title
+    const body = edits.body !== undefined ? edits.body : candidate.body
+    if (!title || !body) fail(ERROR_CODES.INVALID_ARGUMENT, 'confirmed candidate needs a title and body')
+
+    // Reuse the formal memory write path: a confirmed candidate becomes a real
+    // memory with its verified sourceRef and a history entry. The source is
+    // keyed by the real messageId + namespace so a repeat confirm is idempotent.
+    const saved = await saveMemory(caller, spaceId, {
+      title,
+      body,
+      contentType: 'distill-candidate',
+      reason: input.reason || 'confirmed from distill candidate',
+      source: {
+        kind: candidate.originType,
+        text: body,
+        sourceNamespace: 'distill',
+        externalMessageId: candidate.messageId,
+        sourceRef: candidate.sourceRef
+      }
+    }, {
+      session: { hostVerified: true, verifiedSourceRef: candidate.sourceRef }
+    })
+    let finalCandidate
+    try {
+      finalCandidate = await provider.setCandidateStatus(
+        spaceId, candidate.candidateId, 'confirmed', saved.memory.memoryId, candidate.revision
+      )
+    } catch (error) {
+      // A concurrent confirm may have already flipped the row. The memory
+      // write itself is idempotent; report idempotent if the row now says so.
+      const latest = await provider.getCandidate(spaceId, candidate.candidateId)
+      if (latest && latest.status === 'confirmed' && latest.confirmedMemoryId) {
+        return { status: 'idempotent', memoryId: latest.confirmedMemoryId, candidate: latest }
+      }
+      throw error
+    }
+    return {
+      status: saved.status === 'idempotent' ? 'idempotent' : 'confirmed',
+      memoryId: saved.memory.memoryId,
+      candidate: finalCandidate
+    }
+  }
+
+  async function distillReject(caller, spaceId, input = {}) {
+    assertDistillWritable(caller, spaceId)
+    await assertDistillCapability(spaceId)
+    if (!input || !input.candidateId) fail(ERROR_CODES.INVALID_ARGUMENT, 'candidateId required')
+    const candidate = await provider.getCandidate(spaceId, input.candidateId)
+    if (!candidate || candidate.spaceId !== spaceId) {
+      fail(ERROR_CODES.CANDIDATE_NOT_FOUND, 'candidate not found in this space', { candidateId: input.candidateId })
+    }
+    if (candidate.status === 'confirmed') {
+      fail(ERROR_CODES.CANDIDATE_CONFLICT, 'a confirmed candidate cannot be rejected', { candidateId: candidate.candidateId })
+    }
+    if (candidate.status === 'rejected') return { status: 'idempotent', candidate }
+    const updated = await provider.setCandidateStatus(spaceId, candidate.candidateId, 'rejected', null, candidate.revision)
+    return { status: 'rejected', candidate: updated }
+  }
+
+  async function distillStatus(caller, spaceId, sessionId, sessionCreatedAt) {
+    const target = distillReaderScope(caller, spaceId)
+    await assertDistillCapability(target)
+    let sessionKey = null
+    if (sessionId && sessionCreatedAt) sessionKey = sessionIdentity(sessionId, sessionCreatedAt).sessionKey
+    return {
+      available: true,
+      adapters: { source: Boolean(sourceAdapter), model: Boolean(modelAdapter) },
+      progress: sessionKey ? await provider.getProgress(target, sessionKey) : null,
+      fault: sessionKey ? distillFaults.get(faultKey(target, sessionKey)) || null : null
+    }
+  }
+
   return Object.freeze({
     listSpaces: (caller) => {
       const all = provider.listSpaces()
@@ -486,6 +757,7 @@ export async function createMemoryService(provider) {
     sessionSaveMemory, sessionCorrectMemory,
     resolveSession, getSessionBindingFacts,
     bindSpace, rebindSpace, unbindSpace, archiveSpace,
-    listPeople, createPerson, updatePerson, getPersonHistory, listTopics
+    listPeople, createPerson, updatePerson, getPersonHistory, listTopics,
+    distillRun, distillList, distillConfirm, distillReject, distillStatus
   })
 }

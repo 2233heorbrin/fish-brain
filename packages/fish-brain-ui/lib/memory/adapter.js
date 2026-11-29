@@ -10,7 +10,7 @@
 //  - The feature is OFF by default. When disabled, no provider is opened and
 //    node:sqlite is never imported.
 import { ERROR_CODES, fail, MemoryCoreError, normalizeScope } from './core.js'
-import { openProvider, upgradeSchema } from './provider.js'
+import { openProvider, upgradeSchema, upgradeDistillSchema } from './provider.js'
 import { createMemoryService } from './service.js'
 
 const ROUTE = '/api/fish-brain/memory'
@@ -390,8 +390,15 @@ export function applyMemoryApi(ctx, config = {}) {
   function getService() {
     if (!enabled) return Promise.reject(new MemoryCoreError(ERROR_CODES.CAPABILITY_DISABLED, 'memory disabled'))
     if (!servicePromise) {
+      // sourceAdapter/modelAdapter are injected by the trusted host only. They
+      // are never read from the browser request. The real host LlmRuntime is a
+      // cordis service ('llm'); wiring it is this host's job, not this layer's.
+      const distillAdapters = {
+        sourceAdapter: config.sourceAdapter || null,
+        modelAdapter: config.modelAdapter || null
+      }
       servicePromise = openProvider({ dataRoot: config.dataRoot, sqliteModule: config.sqliteModule })
-        .then((p) => { provider = p; return createMemoryService(p) })
+        .then((p) => { provider = p; return createMemoryService(p, distillAdapters) })
     }
     return servicePromise
   }
@@ -425,6 +432,13 @@ export function applyMemoryApi(ctx, config = {}) {
         mode: 'additive-tables-only',
         scope: 'data-root',
         allSpaces: true
+      },
+      distill: {
+        available: true,
+        sourceAdapter: Boolean(config.sourceAdapter),
+        modelAdapter: Boolean(config.modelAdapter),
+        runnable: Boolean(config.sourceAdapter && config.modelAdapter),
+        routes: ['/distill/candidates', '/distill/run', '/distill/confirm', '/distill/reject', '/distill/status', '/distill/progress', '/distill/upgrade']
       }
     }
   }
@@ -531,6 +545,59 @@ export function applyMemoryApi(ctx, config = {}) {
     '/upgrade': {
       methods: ['POST'],
       run: async () => ({ ok: true, ...(await upgradeSchema({ dataRoot: config.dataRoot, sqliteModule: config.sqliteModule })) })
+    },
+    // ---- incremental distill ---------------------------------------------
+    // Candidates are NEVER formal memories. They stay in the candidates table
+    // until an explicit /distill/confirm reuses the formal save path.
+    '/distill/upgrade': {
+      methods: ['POST'],
+      // Explicit additive schema upgrade for legacy DBs. Never automatic.
+      run: async () => ({ ok: true, ...(await upgradeDistillSchema({ dataRoot: config.dataRoot, sqliteModule: config.sqliteModule })) })
+    },
+    '/distill/candidates': {
+      methods: ['GET', 'HEAD'],
+      run: async (service, caller, query) => ({
+        ok: true,
+        candidates: await service.distillList(caller, query.spaceId, query.status || undefined)
+      })
+    },
+    '/distill/run': {
+      methods: ['POST'],
+      // space-view is refused by service.assertDistillWritable. source/session
+      // identity comes from the body only as a TARGET; event truth is resolved
+      // by the injected, trusted sourceAdapter.
+      run: async (service, caller, body, request) => ({
+        ok: true,
+        ...(await service.distillRun(caller, body.spaceId, body, request.signal))
+      })
+    },
+    '/distill/confirm': {
+      methods: ['POST'],
+      run: async (service, caller, body) => ({
+        ok: true,
+        ...(await service.distillConfirm(caller, body.spaceId, body))
+      })
+    },
+    '/distill/reject': {
+      methods: ['POST'],
+      run: async (service, caller, body) => ({
+        ok: true,
+        ...(await service.distillReject(caller, body.spaceId, body))
+      })
+    },
+    '/distill/status': {
+      methods: ['GET', 'HEAD'],
+      run: async (service, caller, query) => ({
+        ok: true,
+        status: await service.distillStatus(caller, query.spaceId, query.sessionId, query.sessionCreatedAt)
+      })
+    },
+    '/distill/progress': {
+      methods: ['GET', 'HEAD'],
+      run: async (service, caller, query) => ({
+        ok: true,
+        progress: await service.distillStatus(caller, query.spaceId, query.sessionId, query.sessionCreatedAt)
+      })
     },
     '/view/list': {
       methods: ['GET', 'HEAD'],

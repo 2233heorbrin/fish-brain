@@ -17,6 +17,11 @@ const CORE_TABLES = ['sources', 'memories', 'history']
 const EXTENDED_TABLES = ['people', 'person_aliases', 'topics', 'memory_people', 'memory_topics', 'source_refs']
 const PERSON_HISTORY_TABLES = ['person_history']
 const ALL_EXTENDED_TABLES = [...EXTENDED_TABLES, ...PERSON_HISTORY_TABLES]
+// Additive distill schema. Never ALTERs or rewrites the 10 existing tables.
+// New databases install it at construction; legacy databases stay without it
+// until an explicit upgradeDistillSchema() runs, and distill calls degrade to
+// CAPABILITY_DISABLED in the meantime.
+export const DISTILL_TABLES = ['candidates', 'distill_progress']
 
 function mapSqliteError(error, fallback) {
   const message = String(error?.message ?? error)
@@ -189,6 +194,38 @@ const EXTENDED_SCHEMA = `
   CREATE INDEX IF NOT EXISTS idx_mem_topics ON memory_topics(topic_id);
 `
 
+// candidate_id = sha256([spaceId, sessionKey, sourceSeq, messageId, contentHash]).
+// UNIQUE key keeps repeated distill of the same event idempotent.
+const DISTILL_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS candidates (
+    candidate_id TEXT PRIMARY KEY,
+    space_id TEXT NOT NULL,
+    session_key TEXT NOT NULL,
+    source_seq INTEGER NOT NULL,
+    message_id TEXT NOT NULL,
+    origin_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    source_ref_json TEXT NOT NULL,
+    reason_codes_json TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    confirmed_memory_id TEXT,
+    UNIQUE (space_id, session_key, message_id, origin_type, source_hash)
+  );
+  CREATE TABLE IF NOT EXISTS distill_progress (
+    session_key TEXT PRIMARY KEY,
+    next_seq INTEGER NOT NULL,
+    space_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_cand_space_status ON candidates(space_id, status);
+  CREATE INDEX IF NOT EXISTS idx_progress_space ON distill_progress(space_id);
+`
+
 function tableNames(db) {
   return db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row) => row.name)
 }
@@ -205,6 +242,7 @@ class SpaceDb {
     const names = tableNames(this.db)
     this.extendedSchema = hasAllTables(names, EXTENDED_TABLES)
     this.personHistorySchema = hasAllTables(names, PERSON_HISTORY_TABLES)
+    this.distillSchema = hasAllTables(names, DISTILL_TABLES)
     this.peopleHasRevision = this.extendedSchema
       && this.db.prepare('PRAGMA table_info(people)').all().some((column) => column.name === 'revision')
     if (!hasAllTables(names, CORE_TABLES)) {
@@ -212,9 +250,11 @@ class SpaceDb {
       this.db.exec(CORE_SCHEMA)
       if (createExtended !== false) {
         this.db.exec(EXTENDED_SCHEMA)
+        this.db.exec(DISTILL_SCHEMA)
         const createdNames = tableNames(this.db)
         this.extendedSchema = hasAllTables(createdNames, EXTENDED_TABLES)
         this.personHistorySchema = hasAllTables(createdNames, PERSON_HISTORY_TABLES)
+        this.distillSchema = hasAllTables(createdNames, DISTILL_TABLES)
         this.peopleHasRevision = this.db.prepare('PRAGMA table_info(people)').all().some((column) => column.name === 'revision')
       }
     }
@@ -229,6 +269,12 @@ class SpaceDb {
     this.assertExtended()
     if (!this.personHistorySchema || !this.peopleHasRevision) {
       fail(ERROR_CODES.CAPABILITY_DISABLED, 'person revision history is not installed; run an explicit upgrade')
+    }
+  }
+
+  assertDistill() {
+    if (!this.distillSchema) {
+      fail(ERROR_CODES.CAPABILITY_DISABLED, 'distill schema is not installed; run an explicit upgradeDistillSchema')
     }
   }
 
@@ -455,6 +501,63 @@ class SpaceDb {
     return { peopleRefs, topicRefs }
   }
 
+  // --- Distill candidates (additive; guarded by assertDistill) ---
+
+  getCandidate(candidateId) {
+    if (!this.distillSchema) return null
+    return this.db.prepare('SELECT * FROM candidates WHERE candidate_id=?').get(candidateId) || null
+  }
+
+  listCandidates(spaceId, status) {
+    if (!this.distillSchema) return []
+    if (status) {
+      return this.db.prepare('SELECT * FROM candidates WHERE space_id=? AND status=? ORDER BY source_seq ASC, created_at ASC')
+        .all(spaceId, status)
+    }
+    return this.db.prepare('SELECT * FROM candidates WHERE space_id=? ORDER BY source_seq ASC, created_at ASC').all(spaceId)
+  }
+
+  insertCandidate(candidate) {
+    this.assertDistill()
+    const result = this.db.prepare(`INSERT OR IGNORE INTO candidates
+      (candidate_id,space_id,session_key,source_seq,message_id,origin_type,title,body,source_ref_json,reason_codes_json,source_hash,status,created_at,updated_at,confirmed_memory_id)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      candidate.candidateId, candidate.spaceId, candidate.sessionKey, candidate.sourceSeq, candidate.messageId,
+      candidate.originType, candidate.title, candidate.body, json(candidate.sourceRef), json(candidate.reasonCodes),
+      candidate.sourceHash, candidate.status || 'pending', candidate.createdAt, candidate.updatedAt, null)
+    return result.changes
+  }
+
+  setCandidateStatus(candidateId, status, confirmedMemoryId, expectedRevision) {
+    this.assertDistill()
+    const row = this.getCandidate(candidateId)
+    if (!row) fail(ERROR_CODES.CANDIDATE_NOT_FOUND, `candidate not found: ${candidateId}`)
+    if (expectedRevision !== undefined && row.revision !== expectedRevision) {
+      fail(ERROR_CODES.CANDIDATE_CONFLICT, `candidate revision conflict: expected ${expectedRevision}, current ${row.revision}`)
+    }
+    const nextRevision = row.revision + 1
+    this.db.prepare(`UPDATE candidates SET status=?, confirmed_memory_id=?, revision=?, updated_at=? WHERE candidate_id=?`)
+      .run(status, confirmedMemoryId ?? row.confirmed_memory_id, nextRevision, new Date().toISOString(), candidateId)
+    return this.getCandidate(candidateId)
+  }
+
+  getProgress(sessionKey) {
+    if (!this.distillSchema) return null
+    return this.db.prepare('SELECT * FROM distill_progress WHERE session_key=?').get(sessionKey) || null
+  }
+
+  advanceProgress(sessionKey, nextSeq, spaceId) {
+    this.assertDistill()
+    // Monotonic guard: a stale or equal seq never moves the cursor backward.
+    const result = this.db.prepare(`INSERT INTO distill_progress (session_key,next_seq,space_id,updated_at)
+      VALUES (?,?,?,?)
+      ON CONFLICT(session_key) DO UPDATE SET
+        next_seq=excluded.next_seq, space_id=excluded.space_id, updated_at=excluded.updated_at
+      WHERE excluded.next_seq > distill_progress.next_seq`).run(
+      sessionKey, nextSeq, spaceId, new Date().toISOString())
+    return result.changes
+  }
+
   // One SQLite transaction: source + current pointer + immutable history.
   transaction(fn) {
     this.db.exec('BEGIN IMMEDIATE')
@@ -516,6 +619,33 @@ function rowToSource(row, sourceRef = null) {
   }
 }
 
+function rowToCandidate(row) {
+  if (!row) return null
+  return {
+    candidateId: row.candidate_id,
+    spaceId: row.space_id,
+    sessionKey: row.session_key,
+    sourceSeq: row.source_seq,
+    messageId: row.message_id,
+    originType: row.origin_type,
+    title: row.title,
+    body: row.body,
+    sourceRef: parse(row.source_ref_json) || {},
+    reasonCodes: parse(row.reason_codes_json) || [],
+    sourceHash: row.source_hash,
+    status: row.status,
+    revision: row.revision,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    confirmedMemoryId: row.confirmed_memory_id
+  }
+}
+
+function rowToProgress(row) {
+  if (!row) return null
+  return { sessionKey: row.session_key, nextSeq: row.next_seq, spaceId: row.space_id, updatedAt: row.updated_at }
+}
+
 function withTxApi(db) {
   return {
     getSource: (id, hash) => rowToSource(db.getSource(id, hash), db.getSourceRef(id, hash)),
@@ -537,7 +667,15 @@ function withTxApi(db) {
     upsertTopic: (spaceId, ref) => db.upsertTopic(spaceId, ref),
     listTopics: (spaceId) => db.listTopics(spaceId),
     upsertMemoryRefs: (memoryId, peopleRefs, topicRefs) => db.upsertMemoryRefs(memoryId, peopleRefs, topicRefs),
-    extendedSchema: db.extendedSchema
+    extendedSchema: db.extendedSchema,
+    distillSchema: db.distillSchema,
+    getCandidate: (id) => rowToCandidate(db.getCandidate(id)),
+    listCandidates: (spaceId, status) => db.listCandidates(spaceId, status).map(rowToCandidate),
+    insertCandidate: (candidate) => db.insertCandidate(candidate),
+    setCandidateStatus: (candidateId, status, confirmedMemoryId, expectedRevision) =>
+      rowToCandidate(db.setCandidateStatus(candidateId, status, confirmedMemoryId, expectedRevision)),
+    getProgress: (sessionKey) => rowToProgress(db.getProgress(sessionKey)),
+    advanceProgress: (sessionKey, nextSeq, spaceId) => db.advanceProgress(sessionKey, nextSeq, spaceId)
   }
 }
 
@@ -793,6 +931,16 @@ export async function openProvider({ dataRoot, sqliteModule } = {}) {
     updatePerson: (spaceId, input) => save(spaceId, (tx) => tx.updatePerson(spaceId, input)),
     listPersonAliases: (spaceId, personId) => read(spaceId, (tx) => tx.listPersonAliases(spaceId, personId)),
     getPersonHistory: (spaceId, personId) => read(spaceId, (tx) => tx.getPersonHistory(spaceId, personId)),
+    // Distill capability is per-space: legacy databases have no distill tables.
+    distillAvailable: async (spaceId) => {
+      const db = await dbFor(spaceId)
+      return db.distillSchema === true
+    },
+    listCandidates: (spaceId, status) => read(spaceId, (tx) => tx.listCandidates(spaceId, status)),
+    getCandidate: (spaceId, candidateId) => read(spaceId, (tx) => tx.getCandidate(candidateId)),
+    getProgress: (spaceId, sessionKey) => read(spaceId, (tx) => tx.getProgress(sessionKey)),
+    setCandidateStatus: (spaceId, candidateId, status, confirmedMemoryId, expectedRevision) =>
+      save(spaceId, (tx) => tx.setCandidateStatus(candidateId, status, confirmedMemoryId, expectedRevision)),
     save,
     read,
     close,
@@ -855,12 +1003,60 @@ export async function upgradeSchema({ dataRoot, sqliteModule } = {}) {
   }
 }
 
+// Explicit additive upgrade for the distill schema. Walks the whole data root,
+// only creates the two new tables, and never touches the 10 existing tables or
+// any stored row. Safe to repeat: already-upgraded spaces are skipped.
+export async function upgradeDistillSchema({ dataRoot, sqliteModule } = {}) {
+  const root = ensureDataRoot(dataRoot)
+  const mod = sqliteModule || await loadSqlite()
+  const registry = await readRegistry(root)
+  const scanned = registry.spaces.map((space) => space.spaceId)
+  const missing = []
+  const created = []
+  for (const space of registry.spaces) {
+    const dir = join(root, SPACE_DIR, space.spaceKey)
+    if (!existsSync(join(dir, DB_FILE))) continue
+    const db = new mod.DatabaseSync(join(dir, DB_FILE))
+    try {
+      const names = tableNames(db)
+      if (hasAllTables(names, DISTILL_TABLES)) continue
+      missing.push(space.spaceId)
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        db.exec(DISTILL_SCHEMA)
+        db.exec('COMMIT')
+      } catch (error) {
+        try { db.exec('ROLLBACK') } catch {}
+        throw error
+      }
+      created.push(space.spaceId)
+    } catch (error) {
+      mapSqliteError(error, ERROR_CODES.STORAGE_UNAVAILABLE)
+    } finally {
+      try { db.close() } catch {}
+    }
+  }
+  return {
+    upgraded: created,
+    distillTables: DISTILL_TABLES,
+    scope: {
+      type: 'data-root',
+      dataRoot: root,
+      scannedSpaceIds: scanned,
+      missingSpaceIds: missing,
+      upgradedSpaceIds: created,
+      allSpaces: true
+    }
+  }
+}
+
 export const providerCapabilities = Object.freeze({
   nodeSqlite: true,
   perSpaceDatabase: true,
   transactionalRevision: true,
   schemaVersion: CONTRACT_VERSION,
   extendedTables: ALL_EXTENDED_TABLES,
+  distillTables: DISTILL_TABLES,
   registryBindings: true,
   personRevisionHistory: true
 })
