@@ -236,3 +236,38 @@ test('participation route flips a memory and writes a real history revision', as
   assert.equal(stopped.json.memory.revision, 3)
   await host.dispose()
 })
+
+test('space-view caller cannot write participation through the reachable route', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mem-adapter-view-write-'))
+  const first = makeHost({ config: { enabled: true, dataRoot: dir } })
+  const created = await first.call('/spaces/create', { method: 'POST', body: { ref: { category: 'project', projectKey: 'p-view-write' } } })
+  const spaceId = created.json.space.spaceId
+  const saved = await first.call('/save', {
+    method: 'POST',
+    body: { spaceId, title: '只读参与', body: '默认不参与', source: { kind: 'user_stated', text: '默认不参与', externalMessageId: 'vw-1' } }
+  })
+  const memoryId = saved.json.memory.memoryId
+  await first.dispose()
+
+  const viewHost = makeHost({
+    config: {
+      enabled: true,
+      dataRoot: dir,
+      resolveTrustedCaller: async () => ({
+        trusted: true, role: 'viewer', ownerId: 'viewer', scope: 'space-view',
+        canManageSpaces: false, allowedSpaces: [spaceId]
+      })
+    }
+  })
+  const denied = await viewHost.call('/participation', {
+    method: 'POST',
+    body: { spaceId, memoryId, expectedRevision: 1, participateInAnswers: true, reason: '只读越权' }
+  })
+  assert.equal(denied.status, 400)
+  assert.equal(denied.json.code, 'SPACE_UNBOUND')
+  const read = await viewHost.call('/detail', { query: { spaceId, memoryId } })
+  assert.equal(read.status, 200)
+  assert.equal(read.json.memory.revision, 1)
+  assert.equal(read.json.memory.participateInAnswers, false)
+  await viewHost.dispose()
+})

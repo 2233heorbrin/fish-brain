@@ -272,6 +272,9 @@ export async function createMemoryService(provider, options = {}) {
       const resolved = resolveSession(caller, targetSpaceId)
       targetSpaceId = resolved.spaceId
     } else {
+      // Participation is a real write: a space-view read grant must never be
+      // accepted here, even when allowedSpaces contains the target.
+      assertManagement(caller)
       assertBound(caller, targetSpaceId)
     }
     if (!input || !input.memoryId) fail(ERROR_CODES.INVALID_ARGUMENT, 'memoryId required')

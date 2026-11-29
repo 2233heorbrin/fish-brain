@@ -139,6 +139,17 @@ function excerpt(text, maxChars) {
   return value.slice(0, Math.max(0, maxChars - 1)) + '…'
 }
 
+function evidenceKey(row) {
+  const memory = (row && row.memory) || {}
+  const source = (row && row.source) || {}
+  const sourceRef = source.sourceRef || {}
+  const sourceId = source.sourceId || sourceRef.sourceId || ''
+  const contentHash = source.contentHash || sourceRef.contentHash || ''
+  if (!sourceId && !contentHash) return `memory:${memory.memoryId}`
+  const revision = memory.revision !== undefined ? memory.revision : sourceRef.revision
+  return `${sourceId}|${contentHash}|${revision === undefined ? '' : revision}`
+}
+
 export function selectRecallItems({ rows, query, limit, maxResultChars = DEFAULT_MAX_RESULT_CHARS, maxExcerptChars = DEFAULT_MAX_EXCERPT_CHARS } = {}) {
   const eligible = []
   for (const row of rows || []) {
@@ -150,10 +161,14 @@ export function selectRecallItems({ rows, query, limit, maxResultChars = DEFAULT
   }
   eligible.sort((a, b) => b.score - a.score || String(a.row.memory.memoryId).localeCompare(String(b.row.memory.memoryId)))
   const items = []
+  const seen = new Set()
   let omitted = 0
+  let deduped = 0
   let usedChars = 0
   for (const entry of eligible) {
     if (items.length >= limit) { omitted += 1; continue }
+    const key = evidenceKey(entry.row)
+    if (seen.has(key)) { deduped += 1; continue }
     const memory = entry.row.memory
     const item = {
       memoryId: memory.memoryId,
@@ -171,6 +186,7 @@ export function selectRecallItems({ rows, query, limit, maxResultChars = DEFAULT
       continue
     }
     items.push(item)
+    seen.add(key)
     usedChars = candidate.length
   }
   return {
@@ -179,6 +195,7 @@ export function selectRecallItems({ rows, query, limit, maxResultChars = DEFAULT
     returned: items.length,
     truncated: eligible.length > items.length,
     omitted,
+    deduped,
     usedChars
   }
 }
@@ -188,6 +205,9 @@ export async function recallFromService({ service, caller, input, config = {} } 
     fail(ERROR_CODES.STORAGE_UNAVAILABLE, 'built-in memory recall service unavailable')
   }
   const normalized = normalizeInput(input, config)
+  const maxChars = Number.isSafeInteger(config.maxResultChars) && config.maxResultChars > 0
+    ? config.maxResultChars
+    : DEFAULT_MAX_RESULT_CHARS
   const resolved = await service.resolveSession(caller, null)
   const page = await service.sessionQuery(caller, { status: 'active' }, null)
   const rows = Array.isArray(page) ? page : (page && Array.isArray(page.items) ? page.items : [])
@@ -195,24 +215,55 @@ export async function recallFromService({ service, caller, input, config = {} } 
     rows,
     query: normalized.query,
     limit: normalized.limit,
-    maxResultChars: config.maxResultChars || DEFAULT_MAX_RESULT_CHARS,
+    maxResultChars: maxChars,
     maxExcerptChars: config.maxExcerptChars || DEFAULT_MAX_EXCERPT_CHARS
   })
-  return {
-    schema: 'fish-memory-recall-result-v1',
-    spaceId: resolved.spaceId,
-    query: normalized.query,
-    total: selected.total,
-    returned: selected.returned,
-    truncated: selected.truncated,
-    budget: {
-      maxChars: config.maxResultChars || DEFAULT_MAX_RESULT_CHARS,
-      usedChars: selected.usedChars,
-      truncated: selected.truncated,
-      omitted: selected.omitted
-    },
-    items: selected.items
+
+  let items = selected.items.slice()
+  let result
+  while (true) {
+    const omitted = Math.max(0, selected.total - items.length - selected.deduped)
+    result = {
+      schema: 'fish-memory-recall-result-v1',
+      spaceId: resolved.spaceId,
+      query: normalized.query,
+      total: selected.total,
+      returned: items.length,
+      truncated: selected.total > items.length,
+      budget: {
+        maxChars,
+        usedChars: 0,
+        truncated: selected.total > items.length,
+        omitted,
+        deduped: selected.deduped
+      },
+      items
+    }
+    // Include the envelope and budget fields themselves in the hard cap.
+    for (let index = 0; index < 4; index += 1) result.budget.usedChars = JSON.stringify(result).length
+    const renderedChars = JSON.stringify(result).length
+    if (renderedChars <= maxChars) break
+    if (items.length === 0) {
+      fail(ERROR_CODES.INVALID_ARGUMENT, 'maxResultChars is too small for the result envelope', {
+        maxChars,
+        actualChars: renderedChars
+      })
+    }
+    items = items.slice(0, -1)
   }
+
+  const finalBinding = await service.resolveSession(caller, null)
+  const bindingKey = (value) => {
+    const binding = value && value.binding
+    return `${(value && value.spaceId) || ''}|${(binding && binding.bindingId) || ''}|${(binding && binding.revision) || ''}|${(binding && binding.boundAt) || ''}`
+  }
+  if (!finalBinding || bindingKey(finalBinding) !== bindingKey(resolved)) {
+    fail(ERROR_CODES.SESSION_UNBOUND, 'session space binding changed during recall', {
+      startedSpaceId: resolved.spaceId,
+      finalSpaceId: finalBinding && finalBinding.spaceId
+    })
+  }
+  return result
 }
 
 export function toolDefinition(ctx, config = {}) {
@@ -239,7 +290,11 @@ export function toolDefinition(ctx, config = {}) {
         fail(ERROR_CODES.STORAGE_UNAVAILABLE, 'fish brain memory service is not mounted')
       }
       const service = await memory.getService()
-      return recallFromService({ service, caller: sessionCaller(identity), input: args, config })
+      const result = await recallFromService({ service, caller: sessionCaller(identity), input: args, config })
+      // Re-check after every await: preset/session identity may change while
+      // the service is being resolved or the query is in flight.
+      assertEligibleAgent(ctx, exec, config)
+      return result
     },
     presentCall: () => ({ card: 'generic', title: 'Recall fish memory', kind: 'read' }),
     presentResult: () => ({ card: 'generic', title: 'Fish memory recall' })

@@ -10,7 +10,7 @@ import test from 'node:test'
 
 import { openProvider } from '../lib/memory/provider.js'
 import { createMemoryService } from '../lib/memory/service.js'
-import { apply, toolDefinition, selectRecallItems, TOOL_NAME } from '../lib/memory/recall-tool.js'
+import { apply, recallFromService, toolDefinition, selectRecallItems, TOOL_NAME } from '../lib/memory/recall-tool.js'
 
 const ISO = '2026-01-01T00:00:00.000Z'
 const SESSION = 'session-recall-1'
@@ -211,4 +211,98 @@ test('recall tool rejects standard preset and seeded or delegated sessions', asy
   await assert.rejects(() => def.execute({ query: '海豚' }, { agent: seeded }), (err) => err.code === 'SESSION_UNBOUND')
   const worker = fakeAgent('fish', { delegationDepth: 1 })
   await assert.rejects(() => def.execute({ query: '海豚' }, { agent: worker }), (err) => err.code === 'SESSION_UNBOUND')
+})
+
+test('final result JSON, including envelope and budget, respects the hard character cap', async () => {
+  const root = await tempRoot()
+  const provider = await openProvider({ dataRoot: root })
+  const service = await createMemoryService(provider)
+  const space = await service.createSpace(admin(), { category: 'project', projectKey: 'cap', displayName: 'Cap space' })
+  for (let index = 0; index < 6; index += 1) {
+    await seed(service, space.spaceId, `海豚长记忆${index}`, `${'海豚项目代号与发布日期。'.repeat(60)}编号${index}`, true)
+  }
+  await provider.bindSessionSpace({ spaceId: space.spaceId, sessionId: SESSION, sessionCreatedAt: ISO, expectedRevision: provider.getRevision() })
+  const result = await recallFromService({
+    service,
+    caller: sessionCaller(),
+    input: { query: '海豚', limit: 8 },
+    config: { maxResultChars: 900, maxExcerptChars: 300 }
+  })
+  assert.ok(JSON.stringify(result).length <= 900, 'serialized result must fit the hard cap')
+  assert.equal(result.budget.usedChars, JSON.stringify(result).length)
+  assert.ok(result.returned < result.total)
+  provider.close()
+  await rm(root, { recursive: true, force: true }).catch(() => {})
+})
+
+test('recall rechecks preset after resolving the service', async () => {
+  const agent = fakeAgent('fish')
+  const service = { resolveSession: async () => ({ spaceId: 'space-a' }), sessionQuery: async () => ({ items: [] }) }
+  const ctx = {
+    agentPresets: { composedPreset: (agentCtx) => (agentCtx && agentCtx.preset) || 'standard' },
+    fishBrainMemory: {
+      getService: async () => {
+        agent.ctx.preset = 'standard'
+        return service
+      }
+    },
+    get(name) { return this[name] }
+  }
+  const def = toolDefinition(ctx)
+  await assert.rejects(() => def.execute({ query: '海豚' }, { agent }), (err) => err.code === 'SESSION_UNBOUND')
+})
+
+test('recall cancels when the active binding changes during the query', async () => {
+  let calls = 0
+  const service = {
+    resolveSession: async () => ({ spaceId: calls++ === 0 ? 'space-a' : 'space-b' }),
+    sessionQuery: async () => ({ items: [] })
+  }
+  await assert.rejects(
+    () => recallFromService({ service, caller: sessionCaller(), input: { query: '海豚' } }),
+    (err) => err.code === 'SESSION_UNBOUND' && /binding changed/.test(err.message)
+  )
+})
+
+test('same source and revision evidence is deduplicated in output', async () => {
+  const memory = {
+    memoryId: 'm1', revision: 1, title: '海豚项目', body: '项目代号是海豚。',
+    topics: [], people: [], status: 'active', participateInAnswers: true
+  }
+  const source = { sourceId: 'src-same', contentHash: 'hash-same', sourceRef: { sourceId: 'src-same', contentHash: 'hash-same', revision: 1 } }
+  const selected = selectRecallItems({
+    rows: [
+      { memory, source },
+      { memory: { ...memory, memoryId: 'm2' }, source }
+    ],
+    query: '海豚',
+    limit: 4
+  })
+  assert.equal(selected.items.length, 1)
+  assert.equal(selected.deduped, 1)
+})
+
+test('space-view grant cannot write participation or revision history', async () => {
+  const root = await tempRoot()
+  const provider = await openProvider({ dataRoot: root })
+  const service = await createMemoryService(provider)
+  const space = await service.createSpace(admin(), { category: 'project', projectKey: 'view-write', displayName: 'View write' })
+  const saved = await seed(service, space.spaceId, '只读空间海豚', '项目代号是海豚。', false)
+  const viewCaller = {
+    trusted: true, role: 'viewer', ownerId: 'owner', scope: 'space-view',
+    canManageSpaces: false, allowedSpaces: [space.spaceId]
+  }
+  await assert.rejects(
+    () => service.setParticipation(viewCaller, space.spaceId, {
+      memoryId: saved.memory.memoryId, expectedRevision: saved.memory.revision,
+      participateInAnswers: true, reason: 'must not write'
+    }),
+    (err) => err.code === 'SPACE_UNBOUND'
+  )
+  const current = await provider.read(space.spaceId, (tx) => tx.getMemory(saved.memory.memoryId))
+  assert.equal(current.revision, saved.memory.revision)
+  const history = await provider.read(space.spaceId, (tx) => tx.getHistory(saved.memory.memoryId))
+  assert.equal(history.length, 1)
+  provider.close()
+  await rm(root, { recursive: true, force: true }).catch(() => {})
 })
