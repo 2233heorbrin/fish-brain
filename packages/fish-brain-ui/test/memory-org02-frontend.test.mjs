@@ -538,3 +538,46 @@ test('[收口] 迟到请求代际落后不得覆盖新状态', async () => {
   assert.equal(ui.probe.state.count, newCountBefore, '迟到响应不得覆盖新状态')
   assert.ok(!ui.probe.nodes().some((n) => n.id === 'm-stale'), '旧响应条目不应出现')
 })
+
+test('[新库召回] 详情页“参与回答/停止参与”双向切换是真实 POST /participation', async () => {
+  const ui = loadMemory({
+    'POST /participation': { ok: true, status: 'updated', memory: { revision: 2, participateInAnswers: true } }
+  })
+  await delay(30)
+  await ui.probe.chooseSource('local', 'sp-1', '项目甲')
+  await delay(20)
+  const row = Object.assign({}, MEM_ROW, { participateInAnswers: false })
+  ui.probe.openParticipation({ id: 'm-1', titleZh: '甲记录', _m: row })
+  await delay(0)
+  let root = ui.byId.get('mem')
+  let confirm = findButton(root, '确认参与', ui.collect)
+  assert.ok(confirm, '未参与时应出现确认参与按钮')
+  confirm.dispatch('click')
+  await delay(30)
+  let call = ui.calls.filter((c) => c.path === '/participation').pop()
+  assert.ok(call, '参与设置应 POST /participation')
+  assert.equal(call.body.participateInAnswers, true)
+  assert.equal(call.body.expectedRevision, 1)
+
+  const row2 = Object.assign({}, MEM_ROW, { participateInAnswers: true, revision: 2 })
+  ui.probe.openParticipation({ id: 'm-1', titleZh: '甲记录', _m: row2 })
+  await delay(0)
+  root = ui.byId.get('mem')
+  confirm = findButton(root, '确认停止参与', ui.collect)
+  assert.ok(confirm, '已参与时应出现停止参与按钮')
+  confirm.dispatch('click')
+  await delay(30)
+  call = ui.calls.filter((c) => c.path === '/participation').pop()
+  assert.equal(call.body.participateInAnswers, false)
+})
+
+test('[新库召回] 查看模式下参与按钮只读，不发 POST', async () => {
+  const ui = loadMemory()
+  await delay(30)
+  await ui.probe.chooseSource('local', 'sp-1', '项目甲', { view: true })
+  await delay(20)
+  ui.calls.length = 0
+  ui.probe.openParticipation({ id: 'm-1', titleZh: '甲记录', _m: MEM_ROW })
+  await delay(20)
+  assert.equal(ui.calls.filter((c) => c.method === 'POST' && c.path === '/participation').length, 0)
+})

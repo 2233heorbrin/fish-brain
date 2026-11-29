@@ -427,6 +427,17 @@ export function applyMemoryApi(ctx, config = {}) {
     return servicePromise
   }
 
+  // Expose the same lazy service to the fish-only recall tool plugin. The
+  // getter is a controlled internal service, not a browser route.
+  if (enabled && typeof ctx.provide === 'function') {
+    try {
+      ctx.provide('fishBrainMemory', Object.freeze({
+        getService: () => getService(),
+        getProvider: () => provider
+      }))
+    } catch { /* older host without provide: recall tool simply stays unmounted */ }
+  }
+
   if (enabled && typeof ctx.on === 'function') {
     try {
       autoTrigger = installDistillAutoTrigger({ ctx, getProvider: () => provider, getService })
@@ -520,6 +531,10 @@ export function applyMemoryApi(ctx, config = {}) {
     '/correct': {
       methods: ['POST'],
       run: async (service, caller, body) => ({ ok: true, ...(await service.correctMemory(caller, body.spaceId, body)) })
+    },
+    '/participation': {
+      methods: ['POST'],
+      run: async (service, caller, body) => ({ ok: true, ...(await service.setParticipation(caller, body.spaceId, body)) })
     }
   }
 
@@ -815,6 +830,10 @@ export function applyMemoryApi(ctx, config = {}) {
         const verified = await verifySessionSource(config, binding, caller.session, sourceRef, body.source && body.source.text)
         return { ok: true, ...(await service.sessionCorrectMemory(sessionCallerForSave(caller, verified), body)) }
       }
+    },
+    '/session/participation': {
+      methods: ['POST'],
+      run: async (service, caller, body) => ({ ok: true, ...(await service.sessionSetParticipation(caller, body)) })
     }
   } : {}
 

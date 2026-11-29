@@ -11,6 +11,7 @@
     "./memory/provider": "./lib/memory/provider.js",
     "./memory/service": "./lib/memory/service.js",
     "./memory/adapter": "./lib/memory/adapter.js",
+    "./memory/recall-tool": "./lib/memory/recall-tool.js",
     "./package.json": "./package.json"
   },
   "files": [

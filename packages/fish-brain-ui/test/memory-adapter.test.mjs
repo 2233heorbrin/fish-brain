@@ -69,7 +69,7 @@ test('disabled feature serves disabled capabilities and never opens SQLite', asy
   const list = await host.call('/list', { query: { spaceId: 'sp-whatever' } })
   assert.equal(list.status, 400)
   assert.equal(list.json.code, 'CAPABILITY_DISABLED')
-  assert.equal(host.routes.size, 9, 'all nine routes register synchronously')
+  assert.equal(host.routes.size, 10, 'all ten routes (including /participation) register synchronously')
   await host.dispose()
   assert.equal(host.routes.size, 0, 'dispose unregisters every route')
 })
@@ -206,4 +206,33 @@ test('dispose then reopen on the same root keeps data intact', async () => {
   assert.equal(list.json.items.length, 1)
   assert.equal(list.json.items[0].memory.title, '重开可读')
   await second.dispose()
+})
+
+test('participation route flips a memory and writes a real history revision', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'mem-adapter-participation-'))
+  const host = makeHost({ config: { enabled: true, dataRoot: dir } })
+  const created = await host.call('/spaces/create', { method: 'POST', body: { ref: { category: 'project', projectKey: 'p-participation' } } })
+  const spaceId = created.json.space.spaceId
+  const saved = await host.call('/save', {
+    method: 'POST',
+    body: { spaceId, title: '参与开关', body: '默认不参与', source: { kind: 'user_stated', text: '默认不参与', externalMessageId: 'p-1' } }
+  })
+  const memoryId = saved.json.memory.memoryId
+  assert.equal(saved.json.memory.participateInAnswers, false)
+  const toggled = await host.call('/participation', {
+    method: 'POST',
+    body: { spaceId, memoryId, expectedRevision: 1, participateInAnswers: true, reason: '开启参与回答' }
+  })
+  assert.equal(toggled.status, 200, JSON.stringify(toggled.json))
+  assert.equal(toggled.json.memory.participateInAnswers, true)
+  assert.equal(toggled.json.memory.revision, 2)
+  const history = await host.call('/history', { query: { spaceId, memoryId } })
+  assert.ok(history.json.history.some((entry) => entry.operation === 'participation'))
+  const stopped = await host.call('/participation', {
+    method: 'POST',
+    body: { spaceId, memoryId, expectedRevision: 2, participateInAnswers: false, reason: '停止参与回答' }
+  })
+  assert.equal(stopped.json.memory.participateInAnswers, false)
+  assert.equal(stopped.json.memory.revision, 3)
+  await host.dispose()
 })

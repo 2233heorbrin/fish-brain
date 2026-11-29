@@ -671,6 +671,19 @@
       acts.appendChild(el('span', 'mem-pop-badge', S.viewMode === 'view' ? '查看模式 · 只读' : '纠错写入未接入'))
     }
     acts.appendChild(fixBtn)
+    // 参与回答是独立于保留策略的开关：详情页必须能双向切换，且切换是真实
+    // revision 写（服务端记录 participation 历史），不是改前端显示。
+    if (S.source === 'local' && n._m) {
+      var participationBtn = el('button', 'd-btn', n._m.participateInAnswers ? '停止参与' : '参与回答')
+      participationBtn.type = 'button'
+      if (writable) {
+        participationBtn.addEventListener('click', function () { openParticipation(n) })
+      } else {
+        participationBtn.disabled = true
+        participationBtn.title = '查看模式（只读）不发起写请求'
+      }
+      acts.appendChild(participationBtn)
+    }
     act.appendChild(acts)
     host.appendChild(act)
   }
@@ -1033,6 +1046,48 @@
           S.loadState = 'idle'
           load()
         } catch (err) { toast('保存失败：' + String(err.message || err)) }
+      })
+      actions.appendChild(save)
+      var cancel = el('button', 'd-btn', '取消')
+      cancel.type = 'button'
+      cancel.addEventListener('click', function () { wrap.remove() })
+      actions.appendChild(cancel)
+      body.appendChild(actions)
+    })
+  }
+
+  function openParticipation(n) {
+    if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
+    var next = !(n._m && n._m.participateInAnswers)
+    modal('参与回答设置（' + firstLine(n.titleZh) + '）', function (body, wrap) {
+      body.appendChild(el('div', 'mem-pop-note', next
+        ? '开启后，这条记忆会在当前空间被 fish 会话按需召回，并占用返回预算；关闭后立刻停止参与。'
+        : '停止参与后，这条记忆不会被 fish 会话按需召回；已生成的历史与来源仍保留。'))
+      var reason = field(body, '变更原因', 'input', { value: next ? '启用参与回答' : '停止参与回答' })
+      var actions = el('div', 'd-actions')
+      var save = el('button', 'd-btn', next ? '确认参与' : '确认停止参与')
+      save.type = 'button'
+      save.addEventListener('click', async function () {
+        if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
+        try {
+          var resp = await memFetch(MEM_BASE + '/participation', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              spaceId: S.spaceId,
+              memoryId: n.id,
+              expectedRevision: n._m ? n._m.revision : 1,
+              participateInAnswers: next,
+              reason: reason.value.trim() || (next ? '启用参与回答' : '停止参与回答')
+            })
+          })
+          var data = await resp.json()
+          if (data.ok !== true) throw new Error(data.code + ': ' + (data.message || ''))
+          wrap.remove()
+          toast((next ? '已参与回答' : '已停止参与') + ' · r' + (data.memory ? data.memory.revision : '?'))
+          S.loadState = 'idle'
+          load()
+        } catch (err) { toast('参与设置失败：' + String(err.message || err)) }
       })
       actions.appendChild(save)
       var cancel = el('button', 'd-btn', '取消')
@@ -1697,7 +1752,7 @@
     s4.appendChild(el('h4', '', '参与回答'))
     var chk = el('div', 'dw-check')
     chk.appendChild(el('span', 'cb', ''))
-    chk.appendChild(el('span', '', '新记忆默认参与回答（逐条保存时选择）'))
+    chk.appendChild(el('span', '', '新记忆默认不参与回答（逐条保存时选择）'))
     chk.appendChild(el('span', 'st', S.source === 'local' ? '逐条可设' : '未接入 / 未知'))
     s4.appendChild(chk)
     s4.appendChild(el('div', 'dw-note', '独立开关；上下文自动注入未实现，不宣称已注入模型。'))
@@ -1705,7 +1760,7 @@
 
     var s5 = el('div', 'dw-sec')
     s5.appendChild(el('h4', '', '更多（未接入）'))
-    ;['归档', '停止参与', '同空间合并', '删除', '跨空间查询', '自动采集', '自动订阅式提炼'].forEach(function (x) {
+    ;['归档', '同空间合并', '删除', '跨空间查询', '自动采集', '自动订阅式提炼'].forEach(function (x) {
       s5.appendChild(el('span', 'dw-disabled', x + ' · 未接入'))
     })
     s5.appendChild(el('div', 'dw-note', '这些能力需要后续写入/调度契约；本块不实现，不做遗忘曲线与一键清空。'))
@@ -1888,6 +1943,7 @@
       reload: load,
       openSaveForm: openSaveForm,
       openCorrection: openCorrection,
+      openParticipation: openParticipation,
       openMessagePicker: openMessagePicker,
       bindingAction: bindingAction,
       loadDistillCandidates: loadDistillData,

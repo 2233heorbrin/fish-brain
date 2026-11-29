@@ -262,6 +262,60 @@ export async function createMemoryService(provider, options = {}) {
     })
   }
 
+  // Toggle answer participation without changing the memory's source identity
+  // or body. This is a real revision write (history operation
+  // "participation") so the change is auditable and the next recall query sees
+  // it immediately.
+  async function setParticipation(caller, spaceId, input, options = {}) {
+    let targetSpaceId = spaceId
+    if (options.session) {
+      const resolved = resolveSession(caller, targetSpaceId)
+      targetSpaceId = resolved.spaceId
+    } else {
+      assertBound(caller, targetSpaceId)
+    }
+    if (!input || !input.memoryId) fail(ERROR_CODES.INVALID_ARGUMENT, 'memoryId required')
+    if (typeof input.participateInAnswers !== 'boolean') {
+      fail(ERROR_CODES.INVALID_ARGUMENT, 'participateInAnswers must be a boolean')
+    }
+    return provider.save(targetSpaceId, (tx) => {
+      const current = tx.getMemory(input.memoryId)
+      if (!current) fail(ERROR_CODES.MEMORY_NOT_FOUND, 'memory not found', { memoryId: input.memoryId })
+      assertExpectedRevision(input.expectedRevision, current.revision)
+      const source = tx.getSource(current.sourceId, current.sourceHash)
+      const sourceRef = source ? source.sourceRef : null
+      const parseArray = (value) => {
+        try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed : [] } catch { return [] }
+      }
+      const people = Array.isArray(current.people) ? current.people : parseArray(current.people)
+      const topics = Array.isArray(current.topics) ? current.topics : parseArray(current.topics)
+      const revision = nextRevision(current.revision)
+      const record = {
+        ...current,
+        revision,
+        people,
+        topics,
+        peopleRefs: people.map((displayName) => ({ displayName })),
+        topicRefs: topics.map((label) => ({ label })),
+        participateInAnswers: input.participateInAnswers,
+        updatedAt: new Date().toISOString()
+      }
+      const entry = buildHistoryEntry(
+        record,
+        source ? { ...source, sourceRef } : { sourceId: current.sourceId, contentHash: current.sourceHash, text: current.body, sourceRef },
+        input.reason || (input.participateInAnswers ? '参与回答' : '停止参与回答'),
+        'participation'
+      )
+      tx.upsertCurrent(record, { contentHash: current.sourceHash, sourceRef })
+      tx.insertHistory(entry)
+      return { status: 'updated', memory: record, previousRevision: current.revision }
+    })
+  }
+
+  async function sessionSetParticipation(caller, input) {
+    return setParticipation(caller, input && input.spaceId, input, { session: caller && caller.session })
+  }
+
   async function listMemories(caller, spaceId, filters = {}) {
     assertBound(caller, spaceId)
     return provider.read(spaceId, (tx) => {
@@ -867,7 +921,7 @@ export async function createMemoryService(provider, options = {}) {
       }
       return provider.createSpace(ref, { ownerId: caller.ownerId })
     },
-    saveMemory, correctMemory, listMemories, queryMemories, getMemory, getHistory, getSource,
+    saveMemory, correctMemory, setParticipation, sessionSetParticipation, listMemories, queryMemories, getMemory, getHistory, getSource,
     viewQuery: (caller, spaceId, filters) => queryMemories({ caller, spaceId, filters, scope: 'space-view' }),
     viewGetMemory, viewGetHistory, viewGetSource,
     sessionQuery: (caller, filters, requestedSpaceId) => {
