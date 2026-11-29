@@ -22,6 +22,12 @@ const ALL_EXTENDED_TABLES = [...EXTENDED_TABLES, ...PERSON_HISTORY_TABLES]
 // until an explicit upgradeDistillSchema() runs, and distill calls degrade to
 // CAPABILITY_DISABLED in the meantime.
 export const DISTILL_TABLES = ['candidates', 'distill_progress']
+// Additive columns on distill_progress. start_seq is the activation boundary:
+// no eligible session event before it may ever be sent to a model. next_seq is
+// the successful-processing cursor and only advances after candidates are
+// committed. Keeping them separate is what prevents "boundary initialized"
+// from being mistaken for "history distilled".
+export const DISTILL_PROGRESS_COLUMNS = ['start_seq', 'start_initialized_at', 'start_source']
 
 function mapSqliteError(error, fallback) {
   const message = String(error?.message ?? error)
@@ -220,7 +226,10 @@ const DISTILL_SCHEMA = `
     session_key TEXT PRIMARY KEY,
     next_seq INTEGER NOT NULL,
     space_id TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    start_seq INTEGER NOT NULL DEFAULT 0,
+    start_initialized_at TEXT,
+    start_source TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_cand_space_status ON candidates(space_id, status);
   CREATE INDEX IF NOT EXISTS idx_progress_space ON distill_progress(space_id);
@@ -234,6 +243,19 @@ function hasAllTables(names, tables) {
   return tables.every((table) => names.includes(table))
 }
 
+function columnNames(db, table) {
+  return db.prepare(`PRAGMA table_info(${table})`).all().map((column) => column.name)
+}
+
+function hasDistillProgressColumns(db) {
+  const existing = columnNames(db, 'distill_progress')
+  return DISTILL_PROGRESS_COLUMNS.every((column) => existing.includes(column))
+}
+
+function hasDistillSchema(db, names) {
+  return hasAllTables(names, DISTILL_TABLES) && hasDistillProgressColumns(db)
+}
+
 class SpaceDb {
   constructor({ DatabaseSync, dir, createExtended }) {
     this.dir = dir
@@ -242,7 +264,7 @@ class SpaceDb {
     const names = tableNames(this.db)
     this.extendedSchema = hasAllTables(names, EXTENDED_TABLES)
     this.personHistorySchema = hasAllTables(names, PERSON_HISTORY_TABLES)
-    this.distillSchema = hasAllTables(names, DISTILL_TABLES)
+    this.distillSchema = hasDistillSchema(this.db, names)
     this.peopleHasRevision = this.extendedSchema
       && this.db.prepare('PRAGMA table_info(people)').all().some((column) => column.name === 'revision')
     if (!hasAllTables(names, CORE_TABLES)) {
@@ -254,7 +276,7 @@ class SpaceDb {
         const createdNames = tableNames(this.db)
         this.extendedSchema = hasAllTables(createdNames, EXTENDED_TABLES)
         this.personHistorySchema = hasAllTables(createdNames, PERSON_HISTORY_TABLES)
-        this.distillSchema = hasAllTables(createdNames, DISTILL_TABLES)
+        this.distillSchema = hasDistillSchema(this.db, createdNames)
         this.peopleHasRevision = this.db.prepare('PRAGMA table_info(people)').all().some((column) => column.name === 'revision')
       }
     }
@@ -546,6 +568,23 @@ class SpaceDb {
     return this.db.prepare('SELECT * FROM distill_progress WHERE session_key=?').get(sessionKey) || null
   }
 
+  // Insert an activation boundary exactly once. It never overwrites an existing
+  // progress row (and therefore never resets a successful cursor to zero).
+  ensureDistillStart(sessionKey, startSeq, spaceId, source = 'auto') {
+    this.assertDistill()
+    if (!Number.isSafeInteger(startSeq) || startSeq < 0) {
+      return { inserted: false, progress: this.getProgress(sessionKey) ? rowToProgress(this.getProgress(sessionKey)) : null }
+    }
+    const existing = this.getProgress(sessionKey)
+    if (existing) return { inserted: false, progress: rowToProgress(existing) }
+    const now = new Date().toISOString()
+    this.db.prepare(`INSERT INTO distill_progress
+      (session_key,next_seq,space_id,updated_at,start_seq,start_initialized_at,start_source)
+      VALUES (?,?,?,?,?,?,?)`).run(
+      sessionKey, startSeq, spaceId, now, startSeq, now, String(source || 'auto').slice(0, 64))
+    return { inserted: true, progress: rowToProgress(this.getProgress(sessionKey)) }
+  }
+
   advanceProgress(sessionKey, nextSeq, spaceId) {
     this.assertDistill()
     // Monotonic guard: a stale or equal seq never moves the cursor backward.
@@ -643,12 +682,22 @@ function rowToCandidate(row) {
 
 function rowToProgress(row) {
   if (!row) return null
-  return { sessionKey: row.session_key, nextSeq: row.next_seq, spaceId: row.space_id, updatedAt: row.updated_at }
+  return {
+    sessionKey: row.session_key,
+    nextSeq: row.next_seq,
+    spaceId: row.space_id,
+    updatedAt: row.updated_at,
+    startSeq: Number.isSafeInteger(row.start_seq) ? row.start_seq : 0,
+    startInitializedAt: row.start_initialized_at || null,
+    startSource: row.start_source || null
+  }
 }
 
 function withTxApi(db) {
   return {
     getSource: (id, hash) => rowToSource(db.getSource(id, hash), db.getSourceRef(id, hash)),
+    getProgress: (sessionKey) => rowToProgress(db.getProgress(sessionKey)),
+    ensureDistillStart: (sessionKey, startSeq, spaceId, source) => db.ensureDistillStart(sessionKey, startSeq, spaceId, source),
     getMemory: (id) => rowToMemory(db.getMemory(id), db.memoryRefs(id)),
     listMemories: () => db.listMemories().map((row) => rowToMemory(row, db.memoryRefs(row.memory_id))),
     getHistory: (id) => db.getHistory(id).map((row) => ({ ...parse(row.payload), reason: row.reason, operation: row.operation, recordedAt: row.recorded_at })),
@@ -939,6 +988,7 @@ export async function openProvider({ dataRoot, sqliteModule } = {}) {
     listCandidates: (spaceId, status) => read(spaceId, (tx) => tx.listCandidates(spaceId, status)),
     getCandidate: (spaceId, candidateId) => read(spaceId, (tx) => tx.getCandidate(candidateId)),
     getProgress: (spaceId, sessionKey) => read(spaceId, (tx) => tx.getProgress(sessionKey)),
+    ensureDistillStart: (spaceId, sessionKey, startSeq, source) => save(spaceId, (tx) => tx.ensureDistillStart(sessionKey, startSeq, spaceId, source)),
     setCandidateStatus: (spaceId, candidateId, status, confirmedMemoryId, expectedRevision) =>
       save(spaceId, (tx) => tx.setCandidateStatus(candidateId, status, confirmedMemoryId, expectedRevision)),
     save,
@@ -1019,11 +1069,30 @@ export async function upgradeDistillSchema({ dataRoot, sqliteModule } = {}) {
     const db = new mod.DatabaseSync(join(dir, DB_FILE))
     try {
       const names = tableNames(db)
-      if (hasAllTables(names, DISTILL_TABLES)) continue
+      const tablesPresent = hasAllTables(names, DISTILL_TABLES)
+      const columnsPresent = tablesPresent && hasDistillProgressColumns(db)
+      if (tablesPresent && columnsPresent) continue
       missing.push(space.spaceId)
       db.exec('BEGIN IMMEDIATE')
       try {
-        db.exec(DISTILL_SCHEMA)
+        if (!tablesPresent) {
+          db.exec(DISTILL_SCHEMA)
+        } else {
+          // Upgrade a distill_progress table created by the previous release:
+          // additive columns only, existing rows keep next_seq and gain a
+          // conservative start_seq=0 unless the explicit start boundary is
+          // initialized by the service. No table or row is rewritten.
+          const existingColumns = columnNames(db, 'distill_progress')
+          if (!existingColumns.includes('start_seq')) {
+            db.exec('ALTER TABLE distill_progress ADD COLUMN start_seq INTEGER NOT NULL DEFAULT 0')
+          }
+          if (!existingColumns.includes('start_initialized_at')) {
+            db.exec('ALTER TABLE distill_progress ADD COLUMN start_initialized_at TEXT')
+          }
+          if (!existingColumns.includes('start_source')) {
+            db.exec('ALTER TABLE distill_progress ADD COLUMN start_source TEXT')
+          }
+        }
         db.exec('COMMIT')
       } catch (error) {
         try { db.exec('ROLLBACK') } catch {}
@@ -1039,6 +1108,7 @@ export async function upgradeDistillSchema({ dataRoot, sqliteModule } = {}) {
   return {
     upgraded: created,
     distillTables: DISTILL_TABLES,
+    distillProgressColumns: DISTILL_PROGRESS_COLUMNS,
     scope: {
       type: 'data-root',
       dataRoot: root,
@@ -1057,6 +1127,7 @@ export const providerCapabilities = Object.freeze({
   schemaVersion: CONTRACT_VERSION,
   extendedTables: ALL_EXTENDED_TABLES,
   distillTables: DISTILL_TABLES,
+  distillProgressColumns: DISTILL_PROGRESS_COLUMNS,
   registryBindings: true,
   personRevisionHistory: true
 })

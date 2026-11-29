@@ -580,7 +580,12 @@ export function applyMemoryApi(ctx, config = {}) {
     },
     '/upgrade': {
       methods: ['POST'],
-      run: async () => ({ ok: true, ...(await upgradeSchema({ dataRoot: config.dataRoot, sqliteModule: config.sqliteModule })) })
+      // Data-root schema migration: re-check the real management contract even
+      // though the host resolver routed this call to a management URL.
+      run: async (service, caller) => {
+        service.assertManagementScope(caller)
+        return { ok: true, ...(await upgradeSchema({ dataRoot: config.dataRoot, sqliteModule: config.sqliteModule })) }
+      }
     },
     // ---- incremental distill ---------------------------------------------
     // Candidates are NEVER formal memories. They stay in the candidates table
@@ -588,7 +593,12 @@ export function applyMemoryApi(ctx, config = {}) {
     '/distill/upgrade': {
       methods: ['POST'],
       // Explicit additive schema upgrade for legacy DBs. Never automatic.
-      run: async () => ({ ok: true, ...(await upgradeDistillSchema({ dataRoot: config.dataRoot, sqliteModule: config.sqliteModule })) })
+      // It writes all spaces, so space-view/session callers must be rejected
+      // before any table is created.
+      run: async (service, caller) => {
+        service.assertManagementScope(caller)
+        return { ok: true, ...(await upgradeDistillSchema({ dataRoot: config.dataRoot, sqliteModule: config.sqliteModule })) }
+      }
     },
     '/distill/candidates': {
       methods: ['GET', 'HEAD'],

@@ -1207,7 +1207,7 @@
     if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
     if (S.source !== 'local' || !S.spaceId || !c || c.status !== 'pending') { toast('候选状态已变化，请刷新后重试'); return }
     modal('确认候选为记忆（' + firstLine(c.title) + '）', function (body, wrap) {
-      body.appendChild(el('div', 'mem-pop-note', '来源性质固定为「' + originLabel(c.originType) + '」；编辑标题或正文后仍按该来源性质留痕，会改称用户原话的情况不会发生。人工编辑会写入确认说明。'))
+      body.appendChild(el('div', 'mem-pop-note', '来源性质按最终正文重新判定：只有逐字保留用户原话时才记为「用户明确表达」；编辑或摘要会记为「系统提炼」，推断保持「模型推断」。候选原始来源性质和人工编辑说明都会保留。'))
       var title = field(body, '标题', 'input', { value: c.title || '' })
       var content = field(body, '正文', 'textarea', { value: c.body || '', rows: 6 })
       var note = field(body, '人工编辑说明（可选）', 'input', { placeholder: '例如：按原文更正错别字' })
@@ -1219,7 +1219,7 @@
         var edits = { title: title.value.trim(), body: content.value.trim() }
         if (!edits.title || !edits.body) { toast('标题与正文均不能为空'); return }
         var edited = edits.title !== (c.title || '') || edits.body !== (c.body || '')
-        var reason = note.value.trim() || (edited ? ('人工编辑后确认（来源性质保持' + originLabel(c.originType) + '）') : '确认候选为记忆（未编辑）')
+        var reason = note.value.trim() || (edited ? '人工编辑后确认（来源性质按最终正文判定）' : '确认候选为记忆（未编辑）')
         try {
           var resp = await memFetch(MEM_BASE + '/distill/confirm', {
             method: 'POST', headers: { 'content-type': 'application/json' },

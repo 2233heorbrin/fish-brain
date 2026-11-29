@@ -331,6 +331,7 @@ export function installDistillAutoTrigger({ ctx, getProvider, getService }) {
     subscribed: false,
     triggers: 0,
     runs: 0,
+    starts: 0,
     skippedPreset: 0,
     skippedWorker: 0,
     skippedBinding: 0,
@@ -349,6 +350,87 @@ export function installDistillAutoTrigger({ ctx, getProvider, getService }) {
     state.lastError = error && error.message ? String(error.message) : String(error)
   }
 
+  function queueEntry(key) {
+    let entry = queues.get(key)
+    if (!entry) {
+      entry = {
+        timer: null, running: false, pending: false, abort: null,
+        startSeq: null, lastSeq: null, startPromise: null, startInit: false, spaceId: null
+      }
+      queues.set(key, entry)
+    }
+    return entry
+  }
+
+  function resetBoundary(entry) {
+    entry.startSeq = null
+    entry.lastSeq = null
+    entry.startPromise = null
+    entry.startInit = false
+    entry.spaceId = null
+  }
+
+  // Resolve the live fish, non-worker session and its active binding, then
+  // make sure an activation boundary exists before any model call. The
+  // boundary is inserted once and never resets an existing successful cursor.
+  async function prepareEntry(entry, sessionId, sessionCreatedAt) {
+    let provider = typeof getProvider === 'function' ? getProvider() : null
+    if (!provider) {
+      try { await getService() } catch { /* lazy open failed; skip below */ }
+      provider = typeof getProvider === 'function' ? getProvider() : null
+    }
+    if (!provider) return null
+    const found = provider.findBinding(sessionId, sessionCreatedAt)
+    const binding = found && found.binding ? found.binding : null
+    const space = binding && typeof provider.getSpace === 'function' ? provider.getSpace(found.spaceId) : null
+    if (!binding || binding.status !== 'active' || !space || space.status === 'archived') {
+      state.skippedBinding += 1
+      // A session observed while unbound must not carry that period into a
+      // later fish binding. Start over on the next eligible event.
+      resetBoundary(entry)
+      return null
+    }
+    if (entry.spaceId && entry.spaceId !== space.spaceId) {
+      // Rebinding to another space is a new activation boundary. Events from
+      // the previous space must not become input for this one.
+      entry.startSeq = entry.lastSeq
+      entry.startPromise = null
+      entry.startInit = false
+    }
+    entry.spaceId = space.spaceId
+    const service = await getService()
+    const caller = {
+      trusted: true,
+      role: 'owner',
+      ownerId: space.ownerId || 'owner',
+      canManageSpaces: true,
+      allowedSpaces: [space.spaceId],
+      scope: 'management'
+    }
+    if (entry.startSeq === null) return null
+    if (!entry.startInit) {
+      entry.startInit = true
+      if (typeof service.distillEnsureStart === 'function') {
+        entry.startPromise = service.distillEnsureStart(caller, space.spaceId, {
+          sessionId, sessionCreatedAt, startSeq: entry.startSeq, source: 'auto'
+        }).then((result) => {
+          state.starts += 1
+          return { service, space, caller, start: result }
+        }).catch((error) => {
+          recordFailure(error)
+          entry.startPromise = null
+          entry.startInit = false
+          throw error
+        })
+      } else {
+        // Only for tiny in-process fakes from older tests that do not model
+        // the start boundary. Real hosts always expose distillEnsureStart.
+        entry.startPromise = Promise.resolve({ service, space, caller, start: { status: 'unsupported' } })
+      }
+    }
+    return entry.startPromise
+  }
+
   async function drain(key, entry, sessionId, sessionCreatedAt) {
     if (disposed) return
     if (entry.running) {
@@ -357,37 +439,12 @@ export function installDistillAutoTrigger({ ctx, getProvider, getService }) {
     }
     entry.running = true
     try {
-      let provider = typeof getProvider === 'function' ? getProvider() : null
-      if (!provider) {
-        // Lazily open the space provider on the first eligible event so the
-        // automatic path does not depend on someone opening the memory UI.
-        try { await getService() } catch { /* leave provider null; skip below */ }
-        provider = typeof getProvider === 'function' ? getProvider() : null
-      }
-      if (!provider) return
-      const found = provider.findBinding(sessionId, sessionCreatedAt)
-      const binding = found && found.binding ? found.binding : null
-      if (!binding || binding.status !== 'active') {
-        state.skippedBinding += 1
-        return
-      }
-      const space = typeof provider.getSpace === 'function' ? provider.getSpace(found.spaceId) : null
-      if (!space || space.status === 'archived') {
-        state.skippedBinding += 1
-        return
-      }
-      const service = await getService()
+      const prepared = await prepareEntry(entry, sessionId, sessionCreatedAt)
+      if (!prepared) return
+      const { service, space, caller } = prepared
       const controller = new AbortController()
       entry.abort = controller
       state.triggers += 1
-      const caller = {
-        trusted: true,
-        role: 'owner',
-        ownerId: space.ownerId || 'owner',
-        canManageSpaces: true,
-        allowedSpaces: [space.spaceId],
-        scope: 'management'
-      }
       const result = await service.distillRun(
         caller,
         space.spaceId,
@@ -413,8 +470,19 @@ export function installDistillAutoTrigger({ ctx, getProvider, getService }) {
     }
   }
 
-  function schedule(session) {
-    if (disposed || !session) return
+  function scheduleDrain(entry, sessionId, sessionCreatedAt) {
+    if (entry.timer) clearTimeout(entry.timer)
+    entry.timer = setTimeout(() => {
+      entry.timer = null
+      void drain(entry.key || '', entry, sessionId, sessionCreatedAt)
+    }, AUTO_TRIGGER_DEBOUNCE_MS)
+    if (entry.timer.unref) entry.timer.unref()
+  }
+
+  function noteEvent(session, event) {
+    if (disposed || !session || !event) return
+    const type = String(event.type || '')
+    if (type !== 'user/message' && type !== 'assistant/message') return
     const sessionId = session.id
     const agents = serviceOf(ctx, 'agents')
     const agent = agents && typeof agents.get === 'function' ? agents.get(sessionId) : null
@@ -424,6 +492,10 @@ export function installDistillAutoTrigger({ ctx, getProvider, getService }) {
       state.skippedWorker += 1
       return
     }
+    const sessionCreatedAt = normalizeHostTime(header.createdAt)
+    if (!sessionCreatedAt) return
+    const key = `${sessionId}\u0000${sessionCreatedAt}`
+    const existing = queues.get(key)
     const presets = serviceOf(ctx, 'agentPresets')
     let composed = null
     try {
@@ -431,28 +503,40 @@ export function installDistillAutoTrigger({ ctx, getProvider, getService }) {
     } catch {}
     if (composed !== 'fish') {
       state.skippedPreset += 1
+      // Leaving fish resets the boundary so a later fish activation starts at
+      // the next eligible event rather than replaying the standard period.
+      if (existing) resetBoundary(existing)
       return
     }
-    const sessionCreatedAt = normalizeHostTime(header.createdAt)
-    if (!sessionCreatedAt) return
-    const key = `${sessionId}\u0000${sessionCreatedAt}`
-    let entry = queues.get(key)
-    if (!entry) {
-      entry = { timer: null, running: false, pending: false, abort: null }
-      queues.set(key, entry)
+    const entry = existing || queueEntry(key)
+    entry.key = key
+    const seq = Number.isSafeInteger(event.seq) ? event.seq : null
+    if (seq !== null) {
+      entry.lastSeq = seq
+      if (entry.startSeq === null) entry.startSeq = seq
+    } else if (entry.startSeq === null) {
+      entry.startSeq = 0
     }
-    if (entry.timer) clearTimeout(entry.timer)
-    entry.timer = setTimeout(() => {
-      entry.timer = null
-      void drain(key, entry, sessionId, sessionCreatedAt)
-    }, AUTO_TRIGGER_DEBOUNCE_MS)
-    if (entry.timer.unref) entry.timer.unref()
+    // Prepare on every event: a user event on an already-started session also
+    // detects a space rebind early, so the first user in the new space becomes
+    // the new boundary instead of being dropped behind it.
+    void prepareEntry(entry, sessionId, sessionCreatedAt).catch((error) => {
+      recordFailure(error)
+      entry.startPromise = null
+      entry.startInit = false
+    })
+    // A user message only establishes the boundary. The model call happens on
+    // the completed assistant message, so the new user turn is included.
+    if (type === 'assistant/message') scheduleDrain(entry, sessionId, sessionCreatedAt)
+  }
+
+  function schedule(session) {
+    noteEvent(session, { type: 'assistant/message' })
   }
 
   function onSessionEvent(session, event) {
-    if (!event || event.type !== 'assistant/message') return
     try {
-      schedule(session)
+      noteEvent(session, event)
     } catch (error) {
       recordFailure(error)
     }

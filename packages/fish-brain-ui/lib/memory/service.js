@@ -68,6 +68,15 @@ export async function createMemoryService(provider, options = {}) {
     }
   }
 
+  // Explicit management gate for data-root schema operations. A space-view or
+  // session caller may be routed to the management URL by the host resolver, so
+  // the route must re-check the real caller contract instead of assuming the
+  // connection owner gate is enough.
+  function assertManagementScope(caller) {
+    assertManagement(caller)
+    return true
+  }
+
   function assertView(caller, spaceId) {
     if (!caller || caller.trusted !== true || scopeOf(caller) !== 'space-view') {
       fail(ERROR_CODES.SPACE_UNBOUND, 'space-view scope requires a trusted read-only caller', { spaceId })
@@ -528,6 +537,33 @@ export async function createMemoryService(provider, options = {}) {
     return { sourceAdapter, modelAdapter }
   }
 
+  // Record the activation boundary for a session. This is deliberately not a
+  // successful distill: it only says "events before startSeq are history that
+  // must not be scanned". A later distillRun still needs a real model batch; if
+  // it fails or is cancelled, nextSeq stays at startSeq.
+  async function distillEnsureStart(caller, spaceId, input = {}) {
+    assertDistillWritable(caller, spaceId)
+    await assertDistillCapability(spaceId)
+    if (!input || !input.sessionId || !input.sessionCreatedAt) {
+      fail(ERROR_CODES.DISTILL_SOURCE_INVALID, 'sessionId and sessionCreatedAt are required')
+    }
+    if (!Number.isSafeInteger(input.startSeq) || input.startSeq < 0) {
+      fail(ERROR_CODES.INVALID_ARGUMENT, 'startSeq must be a non-negative safe integer')
+    }
+    const targetSpaceId = spaceId
+    const identity = sessionIdentity(input.sessionId, input.sessionCreatedAt)
+    const result = await provider.ensureDistillStart(
+      targetSpaceId, identity.sessionKey, input.startSeq, input.source || 'auto'
+    )
+    return {
+      status: result.inserted ? 'recorded' : 'exists',
+      sessionKey: identity.sessionKey,
+      startSeq: result.progress ? result.progress.startSeq : input.startSeq,
+      nextSeq: result.progress ? result.progress.nextSeq : input.startSeq,
+      progress: result.progress
+    }
+  }
+
   async function distillRun(caller, spaceId, input = {}, signal) {
     assertDistillWritable(caller, spaceId)
     await assertDistillCapability(spaceId)
@@ -545,7 +581,17 @@ export async function createMemoryService(provider, options = {}) {
     }
 
     const progress = await provider.getProgress(targetSpaceId, identity.sessionKey)
-    const sinceSeq = progress ? progress.nextSeq : 0
+    if (!progress) {
+      // No activation boundary and no successful cursor. Never fall back to 0:
+      // that would send the session's entire pre-activation history to a model.
+      fail(ERROR_CODES.DISTILL_START_REQUIRED,
+        'no distill start boundary or successful progress exists for this session; initialize a start position before running',
+        { spaceId: targetSpaceId, sessionKey: identity.sessionKey })
+    }
+    const sinceSeq = Math.max(
+      Number.isSafeInteger(progress.nextSeq) ? progress.nextSeq : 0,
+      Number.isSafeInteger(progress.startSeq) ? progress.startSeq : 0
+    )
     let rawEvents
     try {
       rawEvents = await adapters.sourceAdapter.readEvents({
@@ -755,10 +801,17 @@ export async function createMemoryService(provider, options = {}) {
     await assertDistillCapability(target)
     let sessionKey = null
     if (sessionId && sessionCreatedAt) sessionKey = sessionIdentity(sessionId, sessionCreatedAt).sessionKey
+    const progress = sessionKey ? await provider.getProgress(target, sessionKey) : null
     return {
       available: true,
       adapters: { source: Boolean(sourceAdapter), model: Boolean(modelAdapter) },
-      progress: sessionKey ? await provider.getProgress(target, sessionKey) : null,
+      progress,
+      start: progress ? {
+        startSeq: progress.startSeq,
+        initializedAt: progress.startInitializedAt,
+        source: progress.startSource
+      } : null,
+      boundaryOnly: Boolean(progress && progress.nextSeq === progress.startSeq),
       fault: sessionKey ? distillFaults.get(faultKey(target, sessionKey)) || null : null
     }
   }
@@ -790,6 +843,7 @@ export async function createMemoryService(provider, options = {}) {
     resolveSession, getSessionBindingFacts,
     bindSpace, rebindSpace, unbindSpace, archiveSpace,
     listPeople, createPerson, updatePerson, getPersonHistory, listTopics,
-    distillRun, distillList, distillConfirm, distillReject, distillStatus
+    assertManagementScope,
+    distillRun, distillEnsureStart, distillList, distillConfirm, distillReject, distillStatus
   })
 }

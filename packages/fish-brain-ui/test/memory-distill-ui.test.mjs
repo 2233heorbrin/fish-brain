@@ -186,7 +186,8 @@ test('[候选3] 编辑后确认走 /distill/confirm，人工编辑留痕且幂�
   findButton(ui.byId.get('memDetail'), '编辑并确认', ui.collect).dispatch('click')
   const modal = findModal(ui)
   assert.ok(modal)
-  assert.match(allText(modal), /来源性质固定为「用户明确表达」/)
+  assert.match(allText(modal), /来源性质按最终正文重新判定/)
+  assert.match(allText(modal), /只有逐字保留用户原话时才记为「用户明确表达」/)
   const areas = ui.collect(modal, 'TEXTAREA')
   assert.equal(areas.length, 1)
   areas[0].value = '用户改后的正文'
@@ -198,7 +199,7 @@ test('[候选3] 编辑后确认走 /distill/confirm，人工编辑留痕且幂�
   assert.equal(posted[0].spaceId, 'sp-1')
   assert.equal(posted[0].expectedRevision, 1)
   assert.deepEqual(posted[0].edits, { title: C1.title, body: '用户改后的正文' })
-  assert.match(posted[0].reason, /人工编辑后确认（来源性质保持用户明确表达）/)
+  assert.match(posted[0].reason, /人工编辑后确认（来源性质按最终正文判定）/)
   assert.match(ui.byId.get('memToast').textContent, /候选已确认为记忆 · 人工编辑/)
   assert.equal(ui.probe.state.distill.pendingCount, 0)
   assert.equal(ui.probe.state.distill.selectedId, null)

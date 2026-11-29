@@ -69,10 +69,34 @@ function candidateFor(messageId, text, originType = 'user_stated') {
 async function newService(options = {}) {
   const root = await tempRoot()
   const provider = await openProvider({ dataRoot: root })
-  const service = await createMemoryService(provider, {
+  const real = await createMemoryService(provider, {
     sourceAdapter: options.sourceAdapter || makeSourceAdapter({ events: [] }),
     modelAdapter: options.modelAdapter || makeModelAdapter({ candidates: [] })
   })
+  if (options.legacyStart === false) return { root, provider, service: real }
+  // Compatibility for the pre-boundary tests in this file: they exercise an
+  // explicit user-selected full batch, so initialize a start boundary at 0
+  // before their first direct distillRun. New semantics live in
+  // memory-distill-start-boundary.test.mjs (legacyStart:false).
+  const started = new Set()
+  const service = {
+    ...real,
+    async distillRun(caller, spaceId, input = {}, signal) {
+      if (input && input.sessionId && input.sessionCreatedAt) {
+        const key = `${spaceId}\u0000${input.sessionId}\u0000${input.sessionCreatedAt}`
+        if (!started.has(key)) {
+          try {
+            await real.distillEnsureStart(caller, spaceId, {
+              sessionId: input.sessionId, sessionCreatedAt: input.sessionCreatedAt,
+              startSeq: 0, source: 'test-legacy'
+            })
+            started.add(key)
+          } catch {}
+        }
+      }
+      return real.distillRun(caller, spaceId, input, signal)
+    }
+  }
   return { root, provider, service }
 }
 
@@ -224,7 +248,11 @@ async function forceProgressZero(provider, root, spaceId, sessionId) {
     let db = null
     try {
       db = new mod.DatabaseSync(p)
-      db.exec(`DELETE FROM distill_progress WHERE session_key='${key}'`)
+      try {
+        db.exec(`UPDATE distill_progress SET next_seq = COALESCE(start_seq, 0) WHERE session_key='${key}'`)
+      } catch {
+        db.exec(`DELETE FROM distill_progress WHERE session_key='${key}'`)
+      }
     } catch {} finally {
       if (db) { try { db.close() } catch {} }
     }
@@ -302,7 +330,10 @@ test('T4 failure: no candidate and no cursor advance on bad model result; fault 
     model.error = new Error('model down')
     await assertCode(service.distillRun(c, space.spaceId, input), ERROR_CODES.DISTILL_MODEL_FAILED)
     assert.equal((await service.distillList(c, space.spaceId)).length, 0)
-    assert.equal((await service.distillStatus(c, space.spaceId, 'sess-t4', ISO)).progress, null)
+    const failedProgress = (await service.distillStatus(c, space.spaceId, 'sess-t4', ISO)).progress
+    assert.ok(failedProgress, 'boundary row exists but is not a success cursor')
+    assert.equal(failedProgress.nextSeq, 0)
+    assert.equal(failedProgress.startSeq, 0)
     let fault = (await service.distillStatus(c, space.spaceId, 'sess-t4', ISO)).fault
     assert.equal(fault.code, ERROR_CODES.DISTILL_MODEL_FAILED)
 
@@ -320,7 +351,7 @@ test('T4 failure: no candidate and no cursor advance on bad model result; fault 
     await assertCode(service.distillRun(c, space.spaceId, input), ERROR_CODES.DISTILL_MODEL_RESULT_INVALID)
 
     assert.equal((await service.distillList(c, space.spaceId)).length, 0, 'no partial candidates written')
-    assert.equal((await service.distillStatus(c, space.spaceId, 'sess-t4', ISO)).progress, null, 'cursor still 0')
+    assert.equal((await service.distillStatus(c, space.spaceId, 'sess-t4', ISO)).progress.nextSeq, 0, 'cursor still 0 after failures')
 
     // (e) fixed model -> succeeds and clears fault
     model.produce = () => ({ candidates: [candidateFor('m1', '正文', 'user_stated')] })
@@ -418,6 +449,7 @@ test('T6 legacy DB: distill disabled until explicit additive upgrade; old data i
     const up = await upgradeDistillSchema({ dataRoot: root })
     assert.ok(Array.isArray(up.upgraded) && up.upgraded.length >= 1)
     assert.deepEqual(up.distillTables, ['candidates', 'distill_progress'])
+    assert.deepEqual(up.distillProgressColumns, ['start_seq', 'start_initialized_at', 'start_source'])
     assert.equal(up.scope.allSpaces, true)
     const up2 = await upgradeDistillSchema({ dataRoot: root })
     assert.equal(up2.upgraded.length, 0, 'repeat upgrade is a no-op')
@@ -501,6 +533,11 @@ test('T7 read-only: space-view refused on run/confirm/reject; viewing candidates
         assert.equal(confirm.json.code, ERROR_CODES.SPACE_VIEW_READONLY)
         const reject = await viewHost.call(`${base}/distill/reject`, { method: 'POST', body: { spaceId, candidateId: 'x' } })
         assert.equal(reject.json.code, ERROR_CODES.SPACE_VIEW_READONLY)
+        // /distill/upgrade writes schema for every space: a space-view caller
+        // must be rejected by the same management contract before any write.
+        const upgrade = await viewHost.call(`${base}/distill/upgrade`, { method: 'POST', body: {} })
+        assert.equal(upgrade.status, 400)
+        assert.equal(upgrade.json.code, ERROR_CODES.SPACE_UNBOUND)
 
         // viewing candidates is read-only: no formal memory appears
         const registryBefore = await readFile(join(root, 'spaces.json'), 'utf8')
@@ -567,7 +604,7 @@ test('T8 batch limit: every eligible message either processed or left before the
       userEvent(i, `r${i + 1}`, `恢复${i + 1}`))
     model.error = new Error('model down')
     await assertCode(service.distillRun(c, space.spaceId, { sessionId: 'sess-t8b', sessionCreatedAt: ISO }), ERROR_CODES.DISTILL_MODEL_FAILED)
-    assert.equal((await service.distillStatus(c, space.spaceId, 'sess-t8b', ISO)).progress, null)
+    assert.equal((await service.distillStatus(c, space.spaceId, 'sess-t8b', ISO)).progress.nextSeq, 0)
     model.error = null
     model.produce = (items) => ({ candidates: [candidateFor(items[0].messageId, items[0].text, 'user_stated')] })
     const retry = await service.distillRun(c, space.spaceId, { sessionId: 'sess-t8b', sessionCreatedAt: ISO })
