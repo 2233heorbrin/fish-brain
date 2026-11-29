@@ -197,13 +197,22 @@ export function createHostSessionQuerySourceAdapter({ ctx, getProvider }) {
 }
 
 function buildPrompt({ items, existingContext }) {
-  const bounded = items.slice(0, MAX_PROMPT_ITEMS).map((item) => ({
-    seq: item.seq,
-    messageId: item.messageId,
-    role: item.role,
-    text: String(item.text || '').slice(0, MAX_PROMPT_TEXT),
-    eventTime: item.eventTime ?? null
-  }))
+  const bounded = items.slice(0, MAX_PROMPT_ITEMS).map((item) => {
+    const text = String(item.text || '')
+    const truncated = text.length > MAX_PROMPT_TEXT || item.textTruncatedForPrompt === true
+    return {
+      seq: item.seq,
+      messageId: item.messageId,
+      role: item.role,
+      text: text.slice(0, MAX_PROMPT_TEXT),
+      // Explicit coverage: the model can see it only received the prefix, and
+      // the persisted candidate carries TEXT_TRUNCATED instead of pretending
+      // the whole message was distilled.
+      textLength: Number.isSafeInteger(item.sourceRef?.textLength) ? item.sourceRef.textLength : text.length,
+      textTruncated: truncated,
+      eventTime: item.eventTime ?? null
+    }
+  })
   const existing = Array.isArray(existingContext)
     ? existingContext.slice(0, 20).map((candidate) => ({
         title: candidate && candidate.title ? String(candidate.title).slice(0, 200) : '',
@@ -218,7 +227,8 @@ function buildPrompt({ items, existingContext }) {
     '1. messageId/sourceSeq 必须来自 items，不得编造或引用批次外消息。',
     '2. originType 按内容形成方式判定：对会话内容的摘要/压缩必须写 system_extracted；推断/归纳写 model_inferred；禁止写 user_stated（摘要不是原话）。',
     '3. title 最多 200 字，body 最多 4000 字；只写可见对话中的事实，不写凭据、系统提示、人格设定或工具内部数据。',
-    '4. 没有值得记忆的内容时返回 {"candidates":[]}。',
+    '4. 若某条 textTruncated=true，表示你只看到该消息的前 4000 字；不得声称覆盖全文，reasonCodes 必须包含 TEXT_TRUNCATED。',
+    '5. 没有值得记忆的内容时返回 {"candidates":[]}。',
     `输入：${JSON.stringify({ items: bounded, existingCandidates: existing })}`
   ].join('\n')
 }
@@ -327,7 +337,8 @@ export function installDistillAutoTrigger({ ctx, getProvider, getService }) {
     failures: 0,
     lastError: null,
     lastRunAt: null,
-    lastResult: null
+    lastResult: null,
+    lastRemaining: 0
   }
   const queues = new Map()
   const disposers = []
@@ -386,6 +397,10 @@ export function installDistillAutoTrigger({ ctx, getProvider, getService }) {
       state.runs += 1
       state.lastRunAt = new Date().toISOString()
       state.lastResult = result && result.status ? result.status : null
+      state.lastRemaining = result && Number.isSafeInteger(result.remainingItems) ? result.remainingItems : 0
+      // A batch limit is a continuation, not the end of the session. Keep
+      // draining the same session even when no new session/event arrives.
+      if (result && result.hasMore) entry.pending = true
     } catch (error) {
       recordFailure(error)
     } finally {

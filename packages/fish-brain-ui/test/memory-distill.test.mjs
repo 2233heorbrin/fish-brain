@@ -12,6 +12,7 @@ import { createMemoryService } from '../lib/memory/service.js'
 import { applyMemoryApi } from '../lib/memory/adapter.js'
 import { ERROR_CODES, sha256Hex } from '../lib/memory/core.js'
 import { MemoryCoreError } from '../lib/memory/core.js'
+import { DISTILL_LIMITS } from '../lib/memory/distill.js'
 
 const ISO = '2026-01-01T00:00:00.000Z'
 
@@ -516,6 +517,127 @@ test('T7 read-only: space-view refused on run/confirm/reject; viewing candidates
       host.dispose()
     }
   } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// T8 batch authority: 41 eligible messages -> first call consumes exactly the
+// per-call limit and leaves the cursor BEFORE the 41st; a second call with no
+// new events finishes the remainder. A failed call never advances the cursor.
+// ---------------------------------------------------------------------------
+test('T8 batch limit: every eligible message either processed or left before the cursor', async () => {
+  const src = makeSourceAdapter({ events: [] })
+  const model = makeModelAdapter({ candidates: [] })
+  const { root, provider, service } = await newService({ sourceAdapter: src, modelAdapter: model })
+  try {
+    const space = await makeSpace(service, 't8')
+    const c = grant(admin(), space.spaceId)
+    const input = { sessionId: 'sess-t8', sessionCreatedAt: ISO }
+    src.events = Array.from({ length: DISTILL_LIMITS.batchItems + 1 }, (_, i) =>
+      userEvent(i, `m${i + 1}`, `第${i + 1}条消息`))
+    let firstSeen = null
+    model.produce = (items) => {
+      firstSeen = items.map((item) => item.messageId)
+      return { candidates: [candidateFor(items[0].messageId, items[0].text, 'user_stated')] }
+    }
+    const first = await service.distillRun(c, space.spaceId, input)
+    assert.equal(first.status, 'ok')
+    assert.equal(firstSeen.length, DISTILL_LIMITS.batchItems)
+    assert.equal(first.hasMore, true)
+    assert.equal(first.remainingItems, 1)
+    // The cursor must point at (not past) the first unprocessed eligible seq.
+    assert.equal(first.nextSeq, DISTILL_LIMITS.batchItems)
+
+    // No new session event at all: the remaining message is still processed.
+    let secondSeen = null
+    model.produce = (items) => {
+      secondSeen = items.map((item) => item.messageId)
+      return { candidates: [candidateFor(items[0].messageId, items[0].text, 'user_stated')] }
+    }
+    const second = await service.distillRun(c, space.spaceId, input)
+    assert.equal(second.status, 'ok')
+    assert.deepEqual(secondSeen, [`m${DISTILL_LIMITS.batchItems + 1}`])
+    assert.equal(second.hasMore, false)
+    assert.equal(second.remainingItems, 0)
+    assert.equal(second.nextSeq, DISTILL_LIMITS.batchItems + 1)
+
+    // A failed first call leaves the cursor untouched and can be retried.
+    src.events = Array.from({ length: DISTILL_LIMITS.batchItems + 1 }, (_, i) =>
+      userEvent(i, `r${i + 1}`, `恢复${i + 1}`))
+    model.error = new Error('model down')
+    await assertCode(service.distillRun(c, space.spaceId, { sessionId: 'sess-t8b', sessionCreatedAt: ISO }), ERROR_CODES.DISTILL_MODEL_FAILED)
+    assert.equal((await service.distillStatus(c, space.spaceId, 'sess-t8b', ISO)).progress, null)
+    model.error = null
+    model.produce = (items) => ({ candidates: [candidateFor(items[0].messageId, items[0].text, 'user_stated')] })
+    const retry = await service.distillRun(c, space.spaceId, { sessionId: 'sess-t8b', sessionCreatedAt: ISO })
+    assert.equal(retry.status, 'ok')
+    assert.equal(retry.nextSeq, DISTILL_LIMITS.batchItems)
+  } finally {
+    provider.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// T9 confirm re-derives source kind from the FINAL body: an edited body is not
+// the user's verbatim words; verbatim body stays user_stated; inference is
+// never upgraded. Long source text keeps explicit truncation coverage.
+// ---------------------------------------------------------------------------
+test('T9 confirm source kind follows final content; long text keeps explicit truncation', async () => {
+  const src = makeSourceAdapter({ events: [] })
+  const model = makeModelAdapter({ candidates: [] })
+  const { root, provider, service } = await newService({ sourceAdapter: src, modelAdapter: model })
+  try {
+    const space = await makeSpace(service, 't9')
+    const c = grant(admin(), space.spaceId)
+    src.events = [userEvent(0, 'm1', '这个项目周五发布。')]
+    model.produce = () => ({ candidates: [candidateFor('m1', '这个项目周五发布。', 'user_stated')] })
+    await service.distillRun(c, space.spaceId, { sessionId: 'sess-t9a', sessionCreatedAt: ISO })
+    const cand = (await service.distillList(c, space.spaceId))[0]
+    const edited = await service.distillConfirm(c, space.spaceId, {
+      candidateId: cand.candidateId,
+      edits: { body: '这个项目周六发布。' },
+      reason: '人工改成周六'
+    })
+    assert.equal(edited.sourceKind, 'system_extracted')
+    assert.equal(edited.originAdjusted, true)
+    const editedMem = await service.getMemory(c, space.spaceId, edited.memoryId)
+    assert.equal(editedMem.source.kind, 'system_extracted')
+    assert.equal(editedMem.source.sourceRef.role, 'user')
+    assert.equal(editedMem.memory.body, '这个项目周六发布。')
+    const editedHistory = await service.getHistory(c, space.spaceId, edited.memoryId)
+    assert.ok(editedHistory[0].reason.includes('ORIGIN_NOT_VERBATIM'))
+
+    // Verbatim confirmation keeps user_stated.
+    src.events = [userEvent(1, 'm2', '原文就是这句。')]
+    model.produce = () => ({ candidates: [candidateFor('m2', '原文就是这句。', 'user_stated')] })
+    await service.distillRun(c, space.spaceId, { sessionId: 'sess-t9b', sessionCreatedAt: ISO })
+    const cand2 = (await service.distillList(c, space.spaceId)).find((x) => x.messageId === 'm2')
+    const verbatim = await service.distillConfirm(c, space.spaceId, { candidateId: cand2.candidateId })
+    assert.equal(verbatim.sourceKind, 'user_stated')
+    assert.equal(verbatim.originAdjusted, false)
+
+    // A model-inferred candidate is never upgraded by confirmation.
+    src.events = [assistantEvent(2, 'a3', '助手推断内容')]
+    model.produce = () => ({ candidates: [candidateFor('a3', '助手推断内容', 'model_inferred')] })
+    await service.distillRun(c, space.spaceId, { sessionId: 'sess-t9c', sessionCreatedAt: ISO })
+    const cand3 = (await service.distillList(c, space.spaceId)).find((x) => x.messageId === 'a3')
+    const inferred = await service.distillConfirm(c, space.spaceId, { candidateId: cand3.candidateId })
+    assert.equal(inferred.sourceKind, 'model_inferred')
+
+    // Long source: explicit length/truncation flags + TEXT_TRUNCATED reason.
+    const longText = '长'.repeat(4500)
+    src.events = [userEvent(3, 'm4', longText)]
+    model.produce = () => ({ candidates: [candidateFor('m4', longText, 'user_stated')] })
+    await service.distillRun(c, space.spaceId, { sessionId: 'sess-t9d', sessionCreatedAt: ISO })
+    const cand4 = (await service.distillList(c, space.spaceId)).find((x) => x.messageId === 'm4')
+    assert.equal(cand4.sourceRef.textLength, 4500)
+    assert.equal(cand4.sourceRef.excerptTruncated, true)
+    assert.ok(cand4.reasonCodes.includes('TEXT_TRUNCATED'))
+    assert.ok(cand4.body.length <= DISTILL_LIMITS.body)
+  } finally {
+    provider.close()
     await rm(root, { recursive: true, force: true })
   }
 })

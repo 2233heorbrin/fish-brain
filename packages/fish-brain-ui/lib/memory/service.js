@@ -583,7 +583,8 @@ export async function createMemoryService(provider, options = {}) {
       clearFault(targetSpaceId, identity.sessionKey)
       return {
         status: 'no-op', inserted: 0, skipped: 0,
-        nextSeq: sinceSeq, candidates: []
+        nextSeq: sinceSeq, candidates: [],
+        hasMore: false, remaining: 0, remainingItems: 0
       }
     }
 
@@ -630,7 +631,12 @@ export async function createMemoryService(provider, options = {}) {
       inserted,
       skipped: batch.skipped.length,
       nextSeq: batch.nextSeq,
-      candidates: candidates.map((candidate) => candidate.candidateId)
+      candidates: candidates.map((candidate) => candidate.candidateId),
+      // The caller/auto-trigger can immediately continue the remaining
+      // eligible messages even when no new session event arrives.
+      hasMore: Boolean(batch.hasMore),
+      remaining: batch.remaining,
+      remainingItems: batch.remainingItems
     }
   }
 
@@ -663,6 +669,30 @@ export async function createMemoryService(provider, options = {}) {
     const body = edits.body !== undefined ? edits.body : candidate.body
     if (!title || !body) fail(ERROR_CODES.INVALID_ARGUMENT, 'confirmed candidate needs a title and body')
 
+    // The source kind describes how the FINAL body was formed, not just what
+    // the model claimed at candidate time. A user-stated candidate stays
+    // user_stated only while the confirmed body is still the verbatim user
+    // text and the stored excerpt covers the whole message. Any edit that
+    // rephrases/summarises it is downgraded to system_extracted; an inference
+    // is never upgraded by confirmation. The original candidate row keeps its
+    // original originType and the memory history keeps the confirmation reason.
+    const sourceRef = candidate.sourceRef || {}
+    const excerpt = typeof sourceRef.excerpt === 'string' ? sourceRef.excerpt : ''
+    const excerptLengthKnown = Number.isSafeInteger(sourceRef.textLength)
+    const excerptTruncated = sourceRef.excerptTruncated === true ||
+      (excerptLengthKnown && sourceRef.textLength > excerpt.length)
+    let finalSourceKind = candidate.originType
+    let originNote = null
+    if (finalSourceKind === 'user_stated') {
+      const verbatim = sourceRef.role === 'user' && !excerptTruncated && String(body).trim() === excerpt.trim()
+      if (!verbatim) {
+        finalSourceKind = 'system_extracted'
+        originNote = 'ORIGIN_NOT_VERBATIM: confirmed body is not the verbatim user text'
+      }
+    }
+    const baseReason = input.reason || 'confirmed from distill candidate'
+    const reason = originNote ? `${baseReason}; ${originNote}` : baseReason
+
     // Reuse the formal memory write path: a confirmed candidate becomes a real
     // memory with its verified sourceRef and a history entry. The source is
     // keyed by the real messageId + namespace so a repeat confirm is idempotent.
@@ -670,9 +700,9 @@ export async function createMemoryService(provider, options = {}) {
       title,
       body,
       contentType: 'distill-candidate',
-      reason: input.reason || 'confirmed from distill candidate',
+      reason,
       source: {
-        kind: candidate.originType,
+        kind: finalSourceKind,
         text: body,
         sourceNamespace: 'distill',
         externalMessageId: candidate.messageId,
@@ -698,7 +728,9 @@ export async function createMemoryService(provider, options = {}) {
     return {
       status: saved.status === 'idempotent' ? 'idempotent' : 'confirmed',
       memoryId: saved.memory.memoryId,
-      candidate: finalCandidate
+      candidate: finalCandidate,
+      sourceKind: saved.memory.sourceKind,
+      originAdjusted: finalSourceKind !== candidate.originType
     }
   }
 

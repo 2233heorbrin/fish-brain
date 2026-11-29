@@ -35,7 +35,11 @@ export const DISTILL_LIMITS = Object.freeze({
   body: 4000,
   excerpt: 2000,
   reasonCodes: 16,
-  candidates: 32
+  candidates: 32,
+  // One model call consumes at most this many eligible messages. planBatch
+  // never advances the cursor past an eligible message it did not include, so
+  // a large session is processed in consecutive batches without silent loss.
+  batchItems: 40
 })
 
 // Common credential/persona markers. Matched case-insensitively against a single
@@ -122,7 +126,12 @@ export function normalizeDistillEvent(event, ctx) {
     messageId: String(messageId),
     role,
     eventTime: eventTime === undefined || eventTime === null ? null : String(eventTime),
-    excerpt: extracted.text.length > DISTILL_LIMITS.excerpt ? extracted.text.slice(0, DISTILL_LIMITS.excerpt) : extracted.text
+    excerpt: extracted.text.length > DISTILL_LIMITS.excerpt ? extracted.text.slice(0, DISTILL_LIMITS.excerpt) : extracted.text,
+    // The excerpt is only a pointer. textLength/excerptTruncated let confirm
+    // decide whether a final body can still be claimed as the user's verbatim
+    // words, and give the UI an explicit coverage range for long messages.
+    textLength: extracted.text.length,
+    excerptTruncated: extracted.text.length > DISTILL_LIMITS.excerpt
   })
   return Object.freeze({
     seq,
@@ -133,32 +142,53 @@ export function normalizeDistillEvent(event, ctx) {
     contentHash,
     eventTime: sourceRef.eventTime,
     sourceRef,
+    // A single message longer than one model input is kept whole in the item
+    // but flagged so the model input and the persisted candidate both carry an
+    // explicit TEXT_TRUNCATED state instead of silently dropping the tail.
+    textTruncatedForPrompt: extracted.text.length > DISTILL_LIMITS.body,
     excluded: extracted.excluded
   })
 }
 
-// Plan one incremental batch: only events with seq > sinceSeq are considered.
-// The cursor advances past every consumed seq (including excluded events, which
-// were examined), but only after a successful persist or an explicit no-op.
+// Plan one incremental batch: only events with seq >= sinceSeq are considered.
+// The cursor advances past every seq in the examined prefix (including excluded
+// events, which were examined), but NEVER past an eligible message that was
+// left for the next batch. This keeps model input, batch coverage and the
+// persisted success cursor on the same authoritative boundary.
 export function planBatch({ events, sinceSeq, spaceId, sessionKey, sessionId, sessionCreatedAt }) {
   const base = Number.isSafeInteger(sinceSeq) && sinceSeq >= 0 ? sinceSeq : 0
   const raw = Array.isArray(events) ? events : []
-  const newer = raw
+  const ordered = raw
     .map((event) => ({ event, seq: safeSeq(event?.seq ?? event?.eventSeq) }))
     // sinceSeq is the next seq to process (== previous maxSeq + 1), so an
     // event AT sinceSeq is still new. Using `>` here would skip it forever.
     .filter((row) => row.seq !== null && row.seq >= base)
+    .sort((a, b) => a.seq - b.seq)
   const ctx = { spaceId, sessionKey, sessionId, sessionCreatedAt }
   const items = []
   const skipped = []
-  for (const row of newer) {
+  let examined = 0
+  let cutoff = base - 1
+  for (const row of ordered) {
+    // Stop BEFORE an eligible message that would exceed the per-call limit.
+    // That message and everything after it remains >= nextSeq, so a later run
+    // (with or without new events) resumes exactly there.
+    if (items.length >= DISTILL_LIMITS.batchItems) break
+    examined += 1
+    cutoff = row.seq
     const item = normalizeDistillEvent(row.event, ctx)
     if (item) items.push(item)
     else skipped.push({ seq: row.seq, reasonCodes: ['NON_PROSE_EXCLUDED'] })
   }
   items.sort((a, b) => a.seq - b.seq)
-  const maxSeq = newer.length ? Math.max(...newer.map((row) => row.seq)) : base
-  const nextSeq = Math.max(base, maxSeq + 1)
+  const remainingRows = ordered.slice(examined)
+  let remainingItems = 0
+  for (const row of remainingRows) {
+    if (normalizeDistillEvent(row.event, ctx)) remainingItems += 1
+  }
+  const hasMore = remainingRows.length > 0
+  const maxSeq = examined > 0 ? cutoff : base
+  const nextSeq = examined > 0 ? Math.max(base, cutoff + 1) : base
   return Object.freeze({
     spaceId,
     sessionKey,
@@ -169,7 +199,10 @@ export function planBatch({ events, sinceSeq, spaceId, sessionKey, sessionId, se
     skipped: Object.freeze(skipped),
     maxSeq,
     nextSeq,
-    consumed: newer.length
+    consumed: examined,
+    hasMore,
+    remaining: remainingRows.length,
+    remainingItems
   })
 }
 
@@ -263,7 +296,10 @@ export function validateRefinement({ result, items, batch }) {
     if (originType === 'system_extracted' && !reasons.includes('SYSTEM_EXTRACTED')) {
       reasons.push('SYSTEM_EXTRACTED')
     }
-    if (title.truncated || body.truncated) {
+    if (title.truncated || body.truncated || item.textTruncatedForPrompt) {
+      // A source message longer than one model input keeps an explicit
+      // truncation state and its full length in sourceRef; it is never a
+      // silent full success.
       if (!reasons.includes('TEXT_TRUNCATED')) reasons.push('TEXT_TRUNCATED')
     }
     accepted.push({
