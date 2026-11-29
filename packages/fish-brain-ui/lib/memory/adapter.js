@@ -12,6 +12,7 @@
 import { ERROR_CODES, fail, MemoryCoreError, normalizeScope } from './core.js'
 import { openProvider, upgradeSchema, upgradeDistillSchema } from './provider.js'
 import { createMemoryService } from './service.js'
+import { createHostSessionQuerySourceAdapter, createHostLlmModelAdapter, installDistillAutoTrigger } from './distill-host.js'
 
 const ROUTE = '/api/fish-brain/memory'
 
@@ -381,26 +382,55 @@ export function applyMemoryApi(ctx, config = {}) {
   const enabled = config.enabled === true
   let provider = null
   let servicePromise = null
+  let autoTrigger = null
   const sessionBinding = sessionQueryFromContext(ctx, config)
+  // Native host wiring is created lazily/defensively: a stock DSH may not have
+  // every optional service, and an explicit injected adapter always wins.
+  let hostSourceAdapter = null
+  let hostModelAdapter = null
+  if (enabled) {
+    try {
+      hostSourceAdapter = createHostSessionQuerySourceAdapter({ ctx, getProvider: () => provider })
+    } catch { hostSourceAdapter = null }
+    try {
+      hostModelAdapter = createHostLlmModelAdapter({ ctx })
+    } catch { hostModelAdapter = null }
+  }
   ctx.effect(() => () => {
     sessionBinding.dispose()
+    if (autoTrigger) autoTrigger.dispose()
     if (provider) provider.close()
   })
+
+  function distillAdapterInfo() {
+    const sourceAdapter = config.sourceAdapter || hostSourceAdapter || null
+    const modelAdapter = config.modelAdapter || hostModelAdapter || null
+    return {
+      sourceAdapter,
+      modelAdapter,
+      sourceMode: config.sourceAdapter ? 'injected' : (hostSourceAdapter ? 'host-sessionQuery' : 'none'),
+      modelMode: config.modelAdapter ? 'injected' : (hostModelAdapter ? 'host-llm' : 'none')
+    }
+  }
 
   function getService() {
     if (!enabled) return Promise.reject(new MemoryCoreError(ERROR_CODES.CAPABILITY_DISABLED, 'memory disabled'))
     if (!servicePromise) {
       // sourceAdapter/modelAdapter are injected by the trusted host only. They
-      // are never read from the browser request. The real host LlmRuntime is a
-      // cordis service ('llm'); wiring it is this host's job, not this layer's.
-      const distillAdapters = {
-        sourceAdapter: config.sourceAdapter || null,
-        modelAdapter: config.modelAdapter || null
-      }
+      // are never read from the browser request. Without an explicit injection
+      // the native host adapters above are used (real sessionQuery + llm.stream).
+      const info = distillAdapterInfo()
+      const distillAdapters = { sourceAdapter: info.sourceAdapter, modelAdapter: info.modelAdapter }
       servicePromise = openProvider({ dataRoot: config.dataRoot, sqliteModule: config.sqliteModule })
         .then((p) => { provider = p; return createMemoryService(p, distillAdapters) })
     }
     return servicePromise
+  }
+
+  if (enabled && typeof ctx.on === 'function') {
+    try {
+      autoTrigger = installDistillAutoTrigger({ ctx, getProvider: () => provider, getService })
+    } catch { autoTrigger = null }
   }
 
   function currentBinding() {
@@ -433,13 +463,19 @@ export function applyMemoryApi(ctx, config = {}) {
         scope: 'data-root',
         allSpaces: true
       },
-      distill: {
-        available: true,
-        sourceAdapter: Boolean(config.sourceAdapter),
-        modelAdapter: Boolean(config.modelAdapter),
-        runnable: Boolean(config.sourceAdapter && config.modelAdapter),
-        routes: ['/distill/candidates', '/distill/run', '/distill/confirm', '/distill/reject', '/distill/status', '/distill/progress', '/distill/upgrade']
-      }
+      distill: (() => {
+        const info = distillAdapterInfo()
+        return {
+          available: true,
+          sourceAdapter: Boolean(info.sourceAdapter),
+          modelAdapter: Boolean(info.modelAdapter),
+          sourceMode: info.sourceMode,
+          modelMode: info.modelMode,
+          autoTrigger: Boolean(autoTrigger && autoTrigger.state.subscribed),
+          runnable: Boolean(info.sourceAdapter && info.modelAdapter),
+          routes: ['/distill/candidates', '/distill/run', '/distill/confirm', '/distill/reject', '/distill/status', '/distill/progress', '/distill/upgrade']
+        }
+      })()
     }
   }
 
@@ -589,7 +625,8 @@ export function applyMemoryApi(ctx, config = {}) {
       methods: ['GET', 'HEAD'],
       run: async (service, caller, query) => ({
         ok: true,
-        status: await service.distillStatus(caller, query.spaceId, query.sessionId, query.sessionCreatedAt)
+        status: await service.distillStatus(caller, query.spaceId, query.sessionId, query.sessionCreatedAt),
+        autoTrigger: autoTrigger ? autoTrigger.state : null
       })
     },
     '/distill/progress': {

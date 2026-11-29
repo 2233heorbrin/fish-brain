@@ -20,6 +20,7 @@ export const CANDIDATE_STATUS = Object.freeze(['pending', 'confirmed', 'rejected
 export const DISTILL_REASON_CODES = Object.freeze([
   'EVIDENCE_MISSING',
   'ROLE_DOWNGRADED',
+  'ORIGIN_NOT_VERBATIM',
   'TEXT_TRUNCATED',
   'INFERRED_ONLY',
   'SYSTEM_EXTRACTED',
@@ -237,21 +238,30 @@ export function validateRefinement({ result, items, batch }) {
 
     let originType = candidate.originType
     const reasons = sanitizeReasonCodes(candidate.reasonCodes)
-    if (originType === 'user_stated' && item.role !== 'user') {
-      originType = 'model_inferred'
-      if (!reasons.includes('ROLE_DOWNGRADED')) reasons.unshift('ROLE_DOWNGRADED')
+    const title = clampText(candidate.title, DISTILL_LIMITS.title, 'TEXT_TRUNCATED')
+    const body = clampText(candidate.body === undefined ? candidate.title : candidate.body, DISTILL_LIMITS.body, 'TEXT_TRUNCATED')
+    if (!title.text || !body.text) {
+      rejected.push({ messageId, reason: 'EVIDENCE_MISSING' })
+      continue
+    }
+    // Origin follows how the content was formed, not just the message role.
+    // A model summary/rewrite of a user message is not the user's words: it
+    // stays user-role but is stored as system_extracted. Only verbatim user
+    // text may keep user_stated.
+    if (originType === 'user_stated') {
+      if (item.role !== 'user') {
+        originType = 'model_inferred'
+        if (!reasons.includes('ROLE_DOWNGRADED')) reasons.unshift('ROLE_DOWNGRADED')
+      } else if (body.text.trim() !== item.text.trim()) {
+        originType = 'system_extracted'
+        if (!reasons.includes('ORIGIN_NOT_VERBATIM')) reasons.unshift('ORIGIN_NOT_VERBATIM')
+      }
     }
     if (originType === 'model_inferred' && !reasons.includes('INFERRED_ONLY') && reasons.length === 0) {
       reasons.push('INFERRED_ONLY')
     }
     if (originType === 'system_extracted' && !reasons.includes('SYSTEM_EXTRACTED')) {
       reasons.push('SYSTEM_EXTRACTED')
-    }
-    const title = clampText(candidate.title, DISTILL_LIMITS.title, 'TEXT_TRUNCATED')
-    const body = clampText(candidate.body === undefined ? candidate.title : candidate.body, DISTILL_LIMITS.body, 'TEXT_TRUNCATED')
-    if (!title.text || !body.text) {
-      rejected.push({ messageId, reason: 'EVIDENCE_MISSING' })
-      continue
     }
     if (title.truncated || body.truncated) {
       if (!reasons.includes('TEXT_TRUNCATED')) reasons.push('TEXT_TRUNCATED')
