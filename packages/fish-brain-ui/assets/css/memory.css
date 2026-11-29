@@ -248,6 +248,12 @@ textarea.mem-field-input{line-height:1.6}
 .mem-msg-time{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:var(--m-muted-2)}
 .mem-msg-excerpt{color:var(--m-ink);word-break:break-word;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
+/* 待确认候选：沿用抽屉与详情语法，候选与正式记忆保持视觉区分 */
+.mem-distill-sec .dw-kv .k{flex-basis:112px}
+.mem-distill-row{width:100%;margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mem-distill-item{grid-template-columns:96px 48px 64px 1fr}
+.mem-distill-item .mem-msg-seq{color:var(--m-accent)}
+
 @media (max-width:900px){
   .mem-body{grid-template-columns:1fr}
   .mem-detail{display:none}

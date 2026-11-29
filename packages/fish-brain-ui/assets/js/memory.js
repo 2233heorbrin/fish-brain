@@ -51,6 +51,14 @@
     reqEpoch: 0,          // 请求代际号：会话/范围切换或新请求发起时递增，迟到响应不得覆盖新状态
     msgPreview: { beforeSeq: null, nextBeforeSeq: null, hasMore: false, messages: [], loading: false },
     selectedMessage: null,// 用户在来源消息选择器中选中的一条（{seq,messageId,role,time,excerpt}）
+    distill: {            // 待确认候选：与正式记忆分开展示，确认前不参与回答
+      status: null,       // /distill/status 的 status 对象（来源/模型适配器可用性）
+      candidates: [],     // 当前空间的 pending 候选
+      loadState: 'idle',  // idle | loading | ok | empty | error
+      error: '',
+      selectedId: null,
+      seq: 0              // 候选列表局部序号，防止两次候选读取互相覆盖
+    },
     spaces: [],
     spaceId: null,
     spaceName: ''
@@ -137,6 +145,32 @@
   }
   function firstLine(s) {
     return String(s || '').split('\n').find(function (x) { return x.trim() }) || ''
+  }
+  function originLabel(type) {
+    return SOURCE_KIND_LABEL[type] || (type ? String(type) : '未知')
+  }
+  function adapterLabel(value) {
+    if (value === undefined || value === null || value === '') return '未知'
+    if (typeof value === 'object') {
+      if (value.name) return String(value.name)
+      if (value.adapter) return String(value.adapter)
+      if (value.type) return String(value.type)
+      return '已配置'
+    }
+    return String(value)
+  }
+  function distillStatusText() {
+    var st = S.distill.status
+    if (!st) return '适配器状态未获取'
+    var a = st.adapters || {}
+    return '来源=' + adapterLabel(a.source) + ' · 模型=' + adapterLabel(a.model) + (st.available === true ? ' · 可用' : ' · 当前不可用')
+  }
+  function distillPendingCount() {
+    return S.distill.candidates.filter(function (c) { return c && c.status === 'pending' }).length
+  }
+  function refreshDrawerIfOpen() {
+    var dw = $('memDrawer')
+    if (dw && dw.hidden === false) renderDrawer()
   }
 
   // ---------- 视图切换 ----------
@@ -230,22 +264,30 @@
     S.loadState = 'idle'
     S.selectedMessage = null
     S.msgPreview = { beforeSeq: null, nextBeforeSeq: null, hasMore: false, messages: [], loading: false }
+    S.distill.candidates = []
+    S.distill.status = null
+    S.distill.loadState = 'idle'
+    S.distill.error = ''
+    S.distill.selectedId = null
     // view：space-view 只读浏览；manage：可写管理。切到非本地空间时回到管理态。
     S.viewMode = (source === 'local' && opts && opts.view) ? 'view' : 'manage'
     $('memSpacePop').hidden = true
     $('memSpace').setAttribute('aria-expanded', 'false')
     updateSourceButton()
     load()
+    if (S.source === 'local' && S.spaceId) loadDistillData()
   }
   // 进入/退出 space-view 只读浏览（沿用本地空间选择，不改数据源区分）。
   function setViewMode(mode) {
     if (S.source !== 'local') { toast('请先选择一个本地项目空间'); return }
     S.viewMode = (mode === 'view') ? 'view' : 'manage'
     S.sel = null
+    S.distill.selectedId = null
     bumpEpoch()
     updateSourceButton()
     renderAll()
     load()
+    if (S.spaceId) loadDistillData()
   }
   function updateSourceButton() {
     var b = $('memSpace')
@@ -470,12 +512,12 @@
   }
 
   // ---------- 渲染 ----------
-  function renderAll() { renderFooter(); renderList(); renderDetail(); updateAddBtn() }
+  function renderAll() { renderFooter(); renderList(); renderDetail(); updateAddBtn(); refreshDrawerIfOpen() }
 
   function renderFooter() {
     var b = S.binding
     if (S.source === 'local') {
-      $('memFootText').textContent = '来源：内置本地核心（' + (S.spaceName || S.spaceId || '本地空间') + ' · SQLite 事务）　｜　合成/本地项目数据'
+      $('memFootText').textContent = '来源：内置本地核心（' + (S.spaceName || S.spaceId || '本地空间') + ' · SQLite 事务）　｜　合成/本地项目数据　｜　待确认候选：' + distillPendingCount()
       return
     }
     var text = '来源：只读投影（events-projection · 脱敏摘要）　｜　自主记忆核心：未接入'
@@ -538,6 +580,7 @@
 
   function select(id) {
     S.sel = id
+    S.distill.selectedId = null
     S.detailOpen = true
     $('memBody').classList.add('show-detail')
     renderList()
@@ -551,6 +594,7 @@
   function renderDetail() {
     var host = $('memDetail')
     clear(host)
+    if (S.distill.selectedId) { renderDistillDetail(host); return }
     var n = currentNode()
     if (!n) {
       var e = el('div', 'd-empty')
@@ -627,6 +671,84 @@
       acts.appendChild(el('span', 'mem-pop-badge', S.viewMode === 'view' ? '查看模式 · 只读' : '纠错写入未接入'))
     }
     acts.appendChild(fixBtn)
+    act.appendChild(acts)
+    host.appendChild(act)
+  }
+
+  // ---------- 待确认候选详情 ----------
+  function currentDistillCandidate() {
+    return S.distill.candidates.find(function (c) { return c && c.candidateId === S.distill.selectedId }) || null
+  }
+  function renderDistillDetail(host) {
+    var c = currentDistillCandidate()
+    if (!c) {
+      var e = el('div', 'd-empty')
+      e.appendChild(el('h3', '', '候选已不在当前列表'))
+      e.appendChild(el('p', '', '这条候选可能已确认、已拒绝或随范围切换被移出；列表已按服务端结果刷新。'))
+      host.appendChild(e)
+      return
+    }
+    var ref = c.sourceRef || {}
+    var reasons = (c.reasonCodes || []).join(' · ') || '无'
+    var h = el('div', 'd-h')
+    h.appendChild(el('h2', '', firstLine(c.title) || '未命名候选'))
+    h.appendChild(el('span', 'd-kind', '待确认候选'))
+    host.appendChild(h)
+
+    host.appendChild(el('div', 'mem-pop-note', '候选不是正式记忆；查看不会产生写入。确认后才走正式保存路径并写来源与历史。'))
+
+    var sec = el('div', 'd-sec')
+    sec.appendChild(el('h5', '', '候选正文'))
+    sec.appendChild(el('div', 'd-summary' + (c.body ? '' : ' is-missing'), c.body || '（候选正文为空）'))
+    host.appendChild(sec)
+
+    var meta = el('div', 'd-sec')
+    meta.appendChild(el('h5', '', '候选属性'))
+    meta.appendChild(kv('来源性质', originLabel(c.originType)))
+    meta.appendChild(kv('目标空间', c.spaceId || S.spaceId || '—'))
+    meta.appendChild(kv('状态', c.status || 'pending'))
+    meta.appendChild(kv('候选修订', 'r' + (c.revision || 1)))
+    meta.appendChild(kv('形成原因', reasons, true))
+    meta.appendChild(kv('来源指纹', String(c.sourceHash || '').slice(0, 12) || '—', true))
+    meta.appendChild(kv('候选编号', String(c.candidateId || '').slice(0, 16) || '—', true))
+    host.appendChild(meta)
+
+    var src = el('div', 'd-sec')
+    src.appendChild(el('h5', '', '原文来源指针'))
+    src.appendChild(kv('会话', ref.sessionId || '—', true))
+    src.appendChild(kv('事件序号', ref.eventSeq === undefined || ref.eventSeq === null ? '—' : ('#' + ref.eventSeq)))
+    src.appendChild(kv('消息', ref.messageId || '—', true))
+    src.appendChild(kv('角色', ref.role || '—'))
+    src.appendChild(kv('事件时间', fmtTime(ref.eventTime), true))
+    src.appendChild(el('div', 'd-quote', ref.excerpt || '（候选未提供来源摘录）'))
+    host.appendChild(src)
+
+    var act = el('div', 'd-sec')
+    act.appendChild(el('h5', '', '候选操作'))
+    var acts = el('div', 'd-actions')
+    var viewBtn = el('button', 'd-btn', '查看来源')
+    viewBtn.type = 'button'
+    viewBtn.addEventListener('click', function () {
+      toast('候选来源：' + (ref.sessionId || '—') + ' · #' + (ref.eventSeq === undefined ? '—' : ref.eventSeq) + ' · ' + (ref.messageId || '—') + ' · ' + (ref.role || '—'))
+    })
+    acts.appendChild(viewBtn)
+    var writable = (S.source === 'local' && S.viewMode !== 'view' && c.status === 'pending')
+    var confirmBtn = el('button', 'd-btn', '编辑并确认')
+    confirmBtn.type = 'button'
+    var rejectBtn = el('button', 'd-btn', '拒绝候选')
+    rejectBtn.type = 'button'
+    if (writable) {
+      confirmBtn.addEventListener('click', function () { openDistillConfirmForm(c) })
+      rejectBtn.addEventListener('click', function () { distillReject(c) })
+    } else {
+      confirmBtn.disabled = true
+      rejectBtn.disabled = true
+      confirmBtn.title = '查看模式（只读）不发起写请求'
+      rejectBtn.title = '查看模式（只读）不发起写请求'
+      acts.appendChild(el('span', 'mem-pop-badge', S.viewMode === 'view' ? '查看模式 · 只读' : '候选状态已结束'))
+    }
+    acts.appendChild(confirmBtn)
+    acts.appendChild(rejectBtn)
     act.appendChild(acts)
     host.appendChild(act)
   }
@@ -1001,6 +1123,166 @@
     })
   }
 
+  // ---------- 待确认候选（手动提炼闭环） ----------
+  // 候选是服务端增量提炼的产物；查看走 GET，确认/拒绝才走 POST，且只在可写管理态发起。
+  function distillQuery(extra) {
+    var q = new URLSearchParams({ spaceId: S.spaceId || '' })
+    if (extra) Object.keys(extra).forEach(function (k) { if (extra[k]) q.set(k, extra[k]) })
+    return q.toString()
+  }
+
+  async function loadDistillData() {
+    if (S.source !== 'local' || !S.spaceId) return
+    var epoch = S.reqEpoch
+    var seq = ++S.distill.seq
+    S.distill.loadState = 'loading'
+    S.distill.error = ''
+    renderFooter()
+    refreshDrawerIfOpen()
+    try {
+      var resp = await memFetch(MEM_BASE + '/distill/candidates?' + distillQuery({ status: 'pending' }), { cache: 'no-store' })
+      var data = await resp.json()
+      if (epoch !== S.reqEpoch || seq !== S.distill.seq) return
+      if (!data || data.ok !== true) throw new Error(data && (data.message || data.code) ? (data.message || data.code) : ('HTTP ' + resp.status))
+      S.distill.candidates = (data.candidates || []).filter(function (c) { return c && c.status === 'pending' })
+      if (S.distill.selectedId && !currentDistillCandidate()) S.distill.selectedId = null
+      S.distill.loadState = S.distill.candidates.length ? 'ok' : 'empty'
+    } catch (err) {
+      if (epoch !== S.reqEpoch || seq !== S.distill.seq) return
+      S.distill.candidates = []
+      S.distill.selectedId = null
+      S.distill.loadState = 'error'
+      S.distill.error = String(err && err.message ? err.message : err)
+    }
+    if (epoch !== S.reqEpoch || seq !== S.distill.seq) return
+    try {
+      var extra = {}
+      var sid = sessionIdForBinding()
+      var sc = sessionCreatedAtForBinding()
+      if (sid) extra.sessionId = sid
+      if (sc) extra.sessionCreatedAt = sc
+      var sresp = await memFetch(MEM_BASE + '/distill/status?' + distillQuery(extra), { cache: 'no-store' })
+      var sdata = await sresp.json()
+      if (epoch !== S.reqEpoch || seq !== S.distill.seq) return
+      if (sdata && sdata.ok === true) S.distill.status = sdata.status || null
+    } catch (_) { /* 适配器状态失败只影响展示，候选结论保持原样 */ }
+    if (epoch !== S.reqEpoch || seq !== S.distill.seq) return
+    renderAll()
+  }
+
+  function selectDistill(candidateId) {
+    S.distill.selectedId = candidateId
+    S.sel = null
+    S.detailOpen = true
+    $('memBody').classList.add('show-detail')
+    renderAll()
+    closeDrawer()
+  }
+
+  function openDistillCandidateList() {
+    if (!S.distill.candidates.length) {
+      toast(S.distill.loadState === 'error' ? ('候选读取失败：' + S.distill.error) : '当前空间暂无待确认候选')
+      return
+    }
+    modal('待确认候选（' + distillPendingCount() + '）', function (body, wrap) {
+      body.appendChild(el('div', 'mem-pop-note', '候选不是正式记忆；查看只读。确认/拒绝入口只在可写管理态显示，手动提炼不是自动订阅。'))
+      var list = el('div', 'mem-msg-list mem-distill-list')
+      S.distill.candidates.forEach(function (c) {
+        var ref = c.sourceRef || {}
+        var row = el('button', 'mem-msg-item mem-distill-item')
+        row.type = 'button'
+        row.appendChild(el('span', 'mem-msg-seq', originLabel(c.originType)))
+        row.appendChild(el('span', 'mem-msg-role', 'r' + (c.revision || 1)))
+        row.appendChild(el('span', 'mem-msg-time', '#' + (ref.eventSeq === undefined ? '—' : ref.eventSeq)))
+        row.appendChild(el('span', 'mem-msg-excerpt', firstLine(c.title) + ' · ' + firstLine(c.body)))
+        row.addEventListener('click', function () { wrap.remove(); selectDistill(c.candidateId) })
+        list.appendChild(row)
+      })
+      body.appendChild(list)
+    })
+  }
+
+  function openDistillConfirmForm(c) {
+    // 入口与提交前双查：表单可能在可写态打开，点击时已切成 space-view 只读。
+    if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
+    if (S.source !== 'local' || !S.spaceId || !c || c.status !== 'pending') { toast('候选状态已变化，请刷新后重试'); return }
+    modal('确认候选为记忆（' + firstLine(c.title) + '）', function (body, wrap) {
+      body.appendChild(el('div', 'mem-pop-note', '来源性质固定为「' + originLabel(c.originType) + '」；编辑标题或正文后仍按该来源性质留痕，会改称用户原话的情况不会发生。人工编辑会写入确认说明。'))
+      var title = field(body, '标题', 'input', { value: c.title || '' })
+      var content = field(body, '正文', 'textarea', { value: c.body || '', rows: 6 })
+      var note = field(body, '人工编辑说明（可选）', 'input', { placeholder: '例如：按原文更正错别字' })
+      var actions = el('div', 'd-actions')
+      var save = el('button', 'd-btn', '编辑并确认')
+      save.type = 'button'
+      save.addEventListener('click', async function () {
+        if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
+        var edits = { title: title.value.trim(), body: content.value.trim() }
+        if (!edits.title || !edits.body) { toast('标题与正文均不能为空'); return }
+        var edited = edits.title !== (c.title || '') || edits.body !== (c.body || '')
+        var reason = note.value.trim() || (edited ? ('人工编辑后确认（来源性质保持' + originLabel(c.originType) + '）') : '确认候选为记忆（未编辑）')
+        try {
+          var resp = await memFetch(MEM_BASE + '/distill/confirm', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ candidateId: c.candidateId, spaceId: S.spaceId, expectedRevision: c.revision, edits: edits, reason: reason })
+          })
+          var data = await resp.json()
+          if (!data || data.ok !== true) throw new Error(data && (data.code || data.message) ? (data.code + ': ' + (data.message || '')) : ('HTTP ' + resp.status))
+          wrap.remove()
+          S.distill.selectedId = null
+          toast(data.status === 'idempotent' ? '已确认（幂等，无第二条记录）' : ('候选已确认为记忆' + (edited ? ' · 人工编辑' : '')))
+          load()
+          loadDistillData()
+        } catch (err) { toast('确认失败：' + String(err && err.message ? err.message : err)) }
+      })
+      actions.appendChild(save)
+      var cancel = el('button', 'd-btn', '取消')
+      cancel.type = 'button'
+      cancel.addEventListener('click', function () { wrap.remove() })
+      actions.appendChild(cancel)
+      body.appendChild(actions)
+    })
+  }
+
+  async function distillReject(c) {
+    if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
+    if (S.source !== 'local' || !S.spaceId || !c || c.status !== 'pending') { toast('候选状态已变化，请刷新后重试'); return }
+    try {
+      var resp = await memFetch(MEM_BASE + '/distill/reject', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ candidateId: c.candidateId, spaceId: S.spaceId, expectedRevision: c.revision })
+      })
+      var data = await resp.json()
+      if (!data || data.ok !== true) throw new Error(data && (data.code || data.message) ? (data.code + ': ' + (data.message || '')) : ('HTTP ' + resp.status))
+      S.distill.selectedId = null
+      toast(data.status === 'idempotent' ? '候选已拒绝（幂等）' : '候选已拒绝')
+      loadDistillData()
+    } catch (err) { toast('拒绝失败：' + String(err && err.message ? err.message : err)) }
+  }
+
+  async function runDistill() {
+    if (S.viewMode === 'view') { toast('查看模式（只读）不发起写请求'); return }
+    if (S.source !== 'local' || !S.spaceId) { toast('请先选择一个本地项目空间'); return }
+    var sid = sessionIdForBinding()
+    if (!sid) { toast('当前没有已授权的宿主会话，手动提炼缺少目标会话'); return }
+    var body = { spaceId: S.spaceId, sessionId: sid }
+    var sc = sessionCreatedAtForBinding()
+    if (sc) body.sessionCreatedAt = sc
+    var epoch = S.reqEpoch
+    try {
+      var resp = await memFetch(MEM_BASE + '/distill/run', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body)
+      })
+      var data = await resp.json()
+      if (epoch !== S.reqEpoch) return
+      if (!data || data.ok !== true) throw new Error(data && (data.code || data.message) ? (data.code + ': ' + (data.message || '')) : ('HTTP ' + resp.status))
+      var inserted = data.inserted === undefined ? '—' : data.inserted
+      var skipped = data.skipped === undefined ? '—' : data.skipped
+      var nextSeq = data.nextSeq === undefined ? '—' : data.nextSeq
+      toast('手动提炼完成：新增 ' + inserted + ' · 跳过 ' + skipped + ' · 下一序列 ' + nextSeq + '；这是手动触发，不是自动订阅。')
+      loadDistillData()
+    } catch (err) { toast('手动提炼失败：' + String(err && err.message ? err.message : err)) }
+  }
+
   // ---------- 空间面板 ----------
   // Create a new project space through the real adapter. The host resolves the
   // trusted admin identity; browser fields never grant authority. A non-admin
@@ -1308,6 +1590,47 @@
     sb.appendChild(el('div', 'dw-note', '绑定写操作带 expectedRevision；版本冲突会给出可读提示并刷新。sessionId 仅作目标，不因传入偷改绑定。'))
     dw.appendChild(sb)
 
+    // 待确认候选：读取独立只读；确认/拒绝/手动 run 只在可写管理态给出。
+    var dc = el('div', 'dw-sec mem-distill-sec')
+    dc.appendChild(el('h4', '', '待确认候选（手动提炼）'))
+    dc.appendChild(dwkv('当前空间', S.source === 'local' ? (S.spaceName || S.spaceId) : '请选择本地项目空间'))
+    dc.appendChild(dwkv('待确认', String(distillPendingCount())))
+    dc.appendChild(dwkv('适配器', distillStatusText()))
+    var dacts = el('div', 'd-actions')
+    if (S.source === 'local') {
+      var viewC = el('button', 'd-btn', '查看待确认候选')
+      viewC.type = 'button'
+      viewC.addEventListener('click', openDistillCandidateList)
+      dacts.appendChild(viewC)
+      if (S.viewMode === 'view') {
+        dc.appendChild(el('div', 'dw-note', '查看模式（只读）：候选可查看，确认/拒绝与手动提炼入口已收起。'))
+      } else {
+        var runC = el('button', 'd-btn', '手动提炼一次')
+        runC.type = 'button'
+        runC.addEventListener('click', runDistill)
+        dacts.appendChild(runC)
+      }
+      dc.appendChild(dacts)
+      if (S.distill.loadState === 'loading') {
+        dc.appendChild(el('div', 'dw-note', '正在读取当前空间的待确认候选…'))
+      } else if (S.distill.loadState === 'error') {
+        dc.appendChild(el('div', 'dw-note', '候选读取失败：' + (S.distill.error || '未知错误') + '。正式记忆列表与写入能力保持原状。'))
+      } else if (S.distill.loadState === 'empty') {
+        dc.appendChild(el('div', 'dw-note', '当前空间暂无待确认候选（读取成功；确认/拒绝后会自动刷新）。'))
+      } else if (S.distill.candidates.length) {
+        S.distill.candidates.forEach(function (c) {
+          var row = el('button', 'd-btn mem-distill-row', '查看候选 · ' + (firstLine(c.title) || '未命名候选'))
+          row.type = 'button'
+          row.addEventListener('click', function () { selectDistill(c.candidateId) })
+          dc.appendChild(row)
+        })
+      }
+      dc.appendChild(el('div', 'dw-note', '手动提炼是一次性入口，不是自动订阅；候选确认前不是正式记忆，也不参与回答。'))
+    } else {
+      dc.appendChild(el('div', 'dw-note', '候选与当前本地空间绑定。选择本地项目空间后可查看候选与手动提炼状态。'))
+    }
+    dw.appendChild(dc)
+
     // 人物管理：create / update（改名+别名）/ history，稳定 personId，同名不合并。
     var pm = el('div', 'dw-sec')
     pm.appendChild(el('h4', '', '人物管理（当前空间）'))
@@ -1382,7 +1705,7 @@
 
     var s5 = el('div', 'dw-sec')
     s5.appendChild(el('h4', '', '更多（未接入）'))
-    ;['归档', '停止参与', '同空间合并', '删除', '跨空间查询', '自动采集', '模型提炼'].forEach(function (x) {
+    ;['归档', '停止参与', '同空间合并', '删除', '跨空间查询', '自动采集', '自动订阅式提炼'].forEach(function (x) {
       s5.appendChild(el('span', 'dw-disabled', x + ' · 未接入'))
     })
     s5.appendChild(el('div', 'dw-note', '这些能力需要后续写入/调度契约；本块不实现，不做遗忘曲线与一键清空。'))
@@ -1512,8 +1835,13 @@
       S.bindingCreatedAt = null
       S.selectedMessage = null
       S.msgPreview = { beforeSeq: null, nextBeforeSeq: null, hasMore: false, messages: [], loading: false }
+      S.distill.candidates = []
+      S.distill.status = null
+      S.distill.loadState = 'idle'
+      S.distill.error = ''
+      S.distill.selectedId = null
       renderAll()
-      if (S.source === 'local' && S.spaceId) loadLocal()
+      if (S.source === 'local' && S.spaceId) { loadLocal(); loadDistillData() }
       try {
         if (window.parent && window.parent !== window) {
           window.parent.postMessage({
@@ -1542,7 +1870,12 @@
           capabilities: S.capabilities, messagePreview: messagePreviewEnabled(),
           sessionContext: S.sessionContext, bindingFacts: S.bindingFacts, bindingRevision: S.bindingRevision,
           viewMode: S.viewMode, reqEpoch: S.reqEpoch,
-          msgPreview: S.msgPreview, selectedMessage: S.selectedMessage }
+          msgPreview: S.msgPreview, selectedMessage: S.selectedMessage,
+          distill: {
+            loadState: S.distill.loadState, error: S.distill.error,
+            selectedId: S.distill.selectedId, status: S.distill.status,
+            candidates: S.distill.candidates.slice(), pendingCount: distillPendingCount()
+          } }
       },
       nodes: function () { return S.nodes.map(function (n) { return { id: n.id, title: firstLine(n.titleZh), status: n.status, kind: n.kind } }) },
       visible: function () { return visibleNodes().map(function (n) { return n.id }) },
@@ -1557,6 +1890,12 @@
       openCorrection: openCorrection,
       openMessagePicker: openMessagePicker,
       bindingAction: bindingAction,
+      loadDistillCandidates: loadDistillData,
+      runDistill: runDistill,
+      selectDistill: selectDistill,
+      openDistillCandidateList: openDistillCandidateList,
+      openDistillConfirmForm: openDistillConfirmForm,
+      distillReject: distillReject,
       openPersonCreateForm: openPersonCreateForm,
       openPersonUpdateForm: openPersonUpdateForm,
       openPersonHistoryForm: openPersonHistoryForm,
