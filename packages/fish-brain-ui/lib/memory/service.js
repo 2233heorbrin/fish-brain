@@ -564,6 +564,31 @@ export async function createMemoryService(provider, options = {}) {
     }
   }
 
+  // Record one live event's eligibility interval. The auto-trigger calls this
+  // for both fish and excluded (standard/Worker) stretches so a later fish run
+  // can filter out the gap that happened while the same session was not fish.
+  async function distillObserveEvent(caller, spaceId, input = {}) {
+    assertDistillWritable(caller, spaceId)
+    await assertDistillCapability(spaceId)
+    if (!input || !input.sessionId || !input.sessionCreatedAt) {
+      fail(ERROR_CODES.DISTILL_SOURCE_INVALID, 'sessionId and sessionCreatedAt are required')
+    }
+    if (!Number.isSafeInteger(input.seq) || input.seq < 0) {
+      fail(ERROR_CODES.INVALID_ARGUMENT, 'seq must be a non-negative safe integer')
+    }
+    const identity = sessionIdentity(input.sessionId, input.sessionCreatedAt)
+    const result = await provider.recordDistillInterval(
+      spaceId, identity.sessionKey, input.seq, input.eligible === true, input.reason || ''
+    )
+    return {
+      status: result.recorded ? 'recorded' : 'ignored',
+      sessionKey: identity.sessionKey,
+      seq: input.seq,
+      eligible: input.eligible === true,
+      progress: result.progress
+    }
+  }
+
   async function distillRun(caller, spaceId, input = {}, signal) {
     assertDistillWritable(caller, spaceId)
     await assertDistillCapability(spaceId)
@@ -614,8 +639,19 @@ export async function createMemoryService(provider, options = {}) {
     }
     const events = Array.isArray(rawEvents) ? rawEvents
       : (rawEvents && Array.isArray(rawEvents.events) ? rawEvents.events : [])
+    const eligibleIntervals = Array.isArray(progress.intervals)
+      ? progress.intervals.filter((interval) => interval && interval.kind === 'eligible')
+      : []
+
+    // When the live trigger has recorded identity intervals, only events inside
+    // an eligible fish interval may enter a batch. A standard/Worker/unbound
+    // stretch in the same session is a hard gap, not "unprocessed history".
+    const eligibleEvents = eligibleIntervals.length
+      ? events.filter((event) => eligibleIntervals.some((interval) =>
+          event.seq >= interval.startSeq && event.seq <= interval.endSeq))
+      : events
     const batch = planBatch({
-      events,
+      events: eligibleEvents,
       sinceSeq,
       spaceId: targetSpaceId,
       sessionKey: identity.sessionKey,
@@ -844,6 +880,6 @@ export async function createMemoryService(provider, options = {}) {
     bindSpace, rebindSpace, unbindSpace, archiveSpace,
     listPeople, createPerson, updatePerson, getPersonHistory, listTopics,
     assertManagementScope,
-    distillRun, distillEnsureStart, distillList, distillConfirm, distillReject, distillStatus
+    distillRun, distillEnsureStart, distillObserveEvent, distillList, distillConfirm, distillReject, distillStatus
   })
 }

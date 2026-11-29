@@ -27,7 +27,7 @@ export const DISTILL_TABLES = ['candidates', 'distill_progress']
 // the successful-processing cursor and only advances after candidates are
 // committed. Keeping them separate is what prevents "boundary initialized"
 // from being mistaken for "history distilled".
-export const DISTILL_PROGRESS_COLUMNS = ['start_seq', 'start_initialized_at', 'start_source']
+export const DISTILL_PROGRESS_COLUMNS = ['start_seq', 'start_initialized_at', 'start_source', 'intervals_json']
 
 function mapSqliteError(error, fallback) {
   const message = String(error?.message ?? error)
@@ -229,7 +229,8 @@ const DISTILL_SCHEMA = `
     updated_at TEXT NOT NULL,
     start_seq INTEGER NOT NULL DEFAULT 0,
     start_initialized_at TEXT,
-    start_source TEXT
+    start_source TEXT,
+    intervals_json TEXT NOT NULL DEFAULT '[]'
   );
   CREATE INDEX IF NOT EXISTS idx_cand_space_status ON candidates(space_id, status);
   CREATE INDEX IF NOT EXISTS idx_progress_space ON distill_progress(space_id);
@@ -585,6 +586,41 @@ class SpaceDb {
     return { inserted: true, progress: rowToProgress(this.getProgress(sessionKey)) }
   }
 
+  // Record one observed live event's eligibility interval. These intervals are
+  // the authoritative filter for what may be sent to a model: an event outside
+  // every eligible interval belongs to a standard/Worker/unbound stretch and
+  // must never be replayed after a later fish activation. Rows are created only
+  // after an activation boundary exists; excluded events before it are safely
+  // outside the start boundary already.
+  recordDistillInterval(sessionKey, seq, eligible, reason, spaceId) {
+    this.assertDistill()
+    if (!Number.isSafeInteger(seq) || seq < 0) return { recorded: false, progress: null }
+    const existing = this.getProgress(sessionKey)
+    if (!existing) return { recorded: false, progress: null }
+    let intervals
+    try {
+      const parsed = JSON.parse(existing.intervals_json || '[]')
+      intervals = Array.isArray(parsed) ? parsed.filter((item) => item && Number.isSafeInteger(item.startSeq) && Number.isSafeInteger(item.endSeq)) : []
+    } catch {
+      intervals = []
+    }
+    const kind = eligible ? 'eligible' : 'excluded'
+    const last = intervals[intervals.length - 1]
+    if (last && last.kind === kind) {
+      if (seq > last.endSeq) last.endSeq = seq
+      else if (seq < last.startSeq) return { recorded: false, progress: rowToProgress(this.getProgress(sessionKey)) }
+    } else if (last && seq <= last.endSeq) {
+      // Out-of-order event older than the last recorded interval; never widen a
+      // previous range or invent an interval behind it.
+      return { recorded: false, progress: rowToProgress(this.getProgress(sessionKey)) }
+    } else {
+      intervals.push({ kind, startSeq: seq, endSeq: seq, reason: String(reason || '').slice(0, 120) })
+    }
+    this.db.prepare('UPDATE distill_progress SET intervals_json=?, updated_at=? WHERE session_key=?')
+      .run(JSON.stringify(intervals), new Date().toISOString(), sessionKey)
+    return { recorded: true, progress: rowToProgress(this.getProgress(sessionKey)) }
+  }
+
   advanceProgress(sessionKey, nextSeq, spaceId) {
     this.assertDistill()
     // Monotonic guard: a stale or equal seq never moves the cursor backward.
@@ -689,7 +725,15 @@ function rowToProgress(row) {
     updatedAt: row.updated_at,
     startSeq: Number.isSafeInteger(row.start_seq) ? row.start_seq : 0,
     startInitializedAt: row.start_initialized_at || null,
-    startSource: row.start_source || null
+    startSource: row.start_source || null,
+    intervals: (() => {
+      try {
+        const parsed = JSON.parse(row.intervals_json || '[]')
+        return Array.isArray(parsed) ? parsed : []
+      } catch {
+        return []
+      }
+    })()
   }
 }
 
@@ -698,6 +742,7 @@ function withTxApi(db) {
     getSource: (id, hash) => rowToSource(db.getSource(id, hash), db.getSourceRef(id, hash)),
     getProgress: (sessionKey) => rowToProgress(db.getProgress(sessionKey)),
     ensureDistillStart: (sessionKey, startSeq, spaceId, source) => db.ensureDistillStart(sessionKey, startSeq, spaceId, source),
+    recordDistillInterval: (sessionKey, seq, eligible, reason, spaceId) => db.recordDistillInterval(sessionKey, seq, eligible, reason, spaceId),
     getMemory: (id) => rowToMemory(db.getMemory(id), db.memoryRefs(id)),
     listMemories: () => db.listMemories().map((row) => rowToMemory(row, db.memoryRefs(row.memory_id))),
     getHistory: (id) => db.getHistory(id).map((row) => ({ ...parse(row.payload), reason: row.reason, operation: row.operation, recordedAt: row.recorded_at })),
@@ -724,6 +769,7 @@ function withTxApi(db) {
     setCandidateStatus: (candidateId, status, confirmedMemoryId, expectedRevision) =>
       rowToCandidate(db.setCandidateStatus(candidateId, status, confirmedMemoryId, expectedRevision)),
     getProgress: (sessionKey) => rowToProgress(db.getProgress(sessionKey)),
+    recordDistillInterval: (sessionKey, seq, eligible, reason, spaceId) => db.recordDistillInterval(sessionKey, seq, eligible, reason, spaceId),
     advanceProgress: (sessionKey, nextSeq, spaceId) => db.advanceProgress(sessionKey, nextSeq, spaceId)
   }
 }
@@ -989,6 +1035,7 @@ export async function openProvider({ dataRoot, sqliteModule } = {}) {
     getCandidate: (spaceId, candidateId) => read(spaceId, (tx) => tx.getCandidate(candidateId)),
     getProgress: (spaceId, sessionKey) => read(spaceId, (tx) => tx.getProgress(sessionKey)),
     ensureDistillStart: (spaceId, sessionKey, startSeq, source) => save(spaceId, (tx) => tx.ensureDistillStart(sessionKey, startSeq, spaceId, source)),
+    recordDistillInterval: (spaceId, sessionKey, seq, eligible, reason) => save(spaceId, (tx) => tx.recordDistillInterval(sessionKey, seq, eligible, reason, spaceId)),
     setCandidateStatus: (spaceId, candidateId, status, confirmedMemoryId, expectedRevision) =>
       save(spaceId, (tx) => tx.setCandidateStatus(candidateId, status, confirmedMemoryId, expectedRevision)),
     save,
@@ -1091,6 +1138,9 @@ export async function upgradeDistillSchema({ dataRoot, sqliteModule } = {}) {
           }
           if (!existingColumns.includes('start_source')) {
             db.exec('ALTER TABLE distill_progress ADD COLUMN start_source TEXT')
+          }
+          if (!existingColumns.includes('intervals_json')) {
+            db.exec("ALTER TABLE distill_progress ADD COLUMN intervals_json TEXT NOT NULL DEFAULT '[]'")
           }
         }
         db.exec('COMMIT')

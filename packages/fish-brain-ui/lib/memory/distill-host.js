@@ -13,7 +13,7 @@
 // The module deliberately imports no @deepseek-ai/* package at top level so the
 // fish-brain-ui package itself stays dependency-free and loadable in a stock
 // DSH without those packages being resolvable from its own node_modules.
-import { ERROR_CODES, fail, MemoryCoreError } from './core.js'
+import { ERROR_CODES, fail, MemoryCoreError, sessionIdentity } from './core.js'
 
 const AUTO_TRIGGER_DEBOUNCE_MS = 300
 const MAX_PROMPT_ITEMS = 40
@@ -342,6 +342,7 @@ export function installDistillAutoTrigger({ ctx, getProvider, getService }) {
     lastRemaining: 0
   }
   const queues = new Map()
+  const observeChains = new Map()
   const disposers = []
   let disposed = false
 
@@ -431,6 +432,57 @@ export function installDistillAutoTrigger({ ctx, getProvider, getService }) {
     return entry.startPromise
   }
 
+  // Persist the observed event's eligibility interval before any batch runs.
+  // This is what makes a standard/Worker gap inside the same session a hard
+  // exclusion rather than "unprocessed eligible history" when fish returns.
+  async function observeEvent(sessionId, sessionCreatedAt, seq, eligible, reason) {
+    if (!Number.isSafeInteger(seq)) return null
+    let provider = typeof getProvider === 'function' ? getProvider() : null
+    if (!provider) {
+      try { await getService() } catch { return null }
+      provider = typeof getProvider === 'function' ? getProvider() : null
+    }
+    if (!provider) return null
+    const found = provider.findBinding(sessionId, sessionCreatedAt)
+    const binding = found && found.binding ? found.binding : null
+    if (!binding || !found.spaceId) return null
+    const space = typeof provider.getSpace === 'function' ? provider.getSpace(found.spaceId) : null
+    if (!space || space.status === 'archived') return null
+    const service = await getService()
+    const caller = {
+      trusted: true, role: 'owner', ownerId: space.ownerId || 'owner',
+      canManageSpaces: true, allowedSpaces: [space.spaceId], scope: 'management'
+    }
+    const finalEligible = Boolean(eligible) && binding.status === 'active'
+    if (finalEligible && typeof service.distillEnsureStart === 'function') {
+      await service.distillEnsureStart(caller, space.spaceId, {
+        sessionId, sessionCreatedAt, startSeq: seq, source: 'auto'
+      })
+    }
+    if (typeof service.distillObserveEvent === 'function') {
+      await service.distillObserveEvent(caller, space.spaceId, {
+        sessionId, sessionCreatedAt, seq, eligible: finalEligible,
+        reason: finalEligible ? reason : 'excluded: inactive binding'
+      })
+    }
+    // The same session may have historic bindings in other spaces. Record the
+    // gap there too, otherwise the previous eligible interval would be widened
+    // across an A->B->A switch and B events would leak back into A.
+    const identity = sessionIdentity(sessionId, sessionCreatedAt)
+    if (typeof provider.listSpaces === 'function' && typeof provider.recordDistillInterval === 'function') {
+      for (const other of provider.listSpaces()) {
+        if (other.spaceId === space.spaceId) continue
+        if (!Array.isArray(other.bindings) || !other.bindings.some((item) => item.sessionKey === identity.sessionKey)) continue
+        if (typeof provider.getProgress === 'function') {
+          const otherProgress = await provider.getProgress(other.spaceId, identity.sessionKey)
+          if (!otherProgress) continue
+        }
+        await provider.recordDistillInterval(other.spaceId, identity.sessionKey, seq, false, `excluded: other space ${space.spaceId}`)
+      }
+    }
+    return space.spaceId
+  }
+
   async function drain(key, entry, sessionId, sessionCreatedAt) {
     if (disposed) return
     if (entry.running) {
@@ -479,7 +531,7 @@ export function installDistillAutoTrigger({ ctx, getProvider, getService }) {
     if (entry.timer.unref) entry.timer.unref()
   }
 
-  function noteEvent(session, event) {
+  async function noteEvent(session, event) {
     if (disposed || !session || !event) return
     const type = String(event.type || '')
     if (type !== 'user/message' && type !== 'assistant/message') return
@@ -501,16 +553,26 @@ export function installDistillAutoTrigger({ ctx, getProvider, getService }) {
     try {
       if (presets && typeof presets.composedPreset === 'function') composed = presets.composedPreset(agent.ctx)
     } catch {}
-    if (composed !== 'fish') {
+    const seq = Number.isSafeInteger(event.seq) ? event.seq : null
+    const eligible = composed === 'fish'
+    // Serialize observation per session so a fast assistant event can never
+    // create the start boundary before its preceding user message is recorded.
+    const previous = observeChains.get(key) || Promise.resolve()
+    let task
+    task = previous.then(() => observeEvent(sessionId, sessionCreatedAt, seq, eligible, eligible ? 'eligible' : `preset:${composed || 'unknown'}`))
+      .catch((error) => { recordFailure(error); return null })
+      .finally(() => { if (observeChains.get(key) === task) observeChains.delete(key) })
+    observeChains.set(key, task)
+    await task
+    if (!eligible) {
       state.skippedPreset += 1
-      // Leaving fish resets the boundary so a later fish activation starts at
-      // the next eligible event rather than replaying the standard period.
+      // Leaving fish resets the in-memory queue so a later fish activation
+      // starts at the next eligible event rather than replaying the gap.
       if (existing) resetBoundary(existing)
       return
     }
     const entry = existing || queueEntry(key)
     entry.key = key
-    const seq = Number.isSafeInteger(event.seq) ? event.seq : null
     if (seq !== null) {
       entry.lastSeq = seq
       if (entry.startSeq === null) entry.startSeq = seq
@@ -531,12 +593,12 @@ export function installDistillAutoTrigger({ ctx, getProvider, getService }) {
   }
 
   function schedule(session) {
-    noteEvent(session, { type: 'assistant/message' })
+    void noteEvent(session, { type: 'assistant/message' }).catch(recordFailure)
   }
 
   function onSessionEvent(session, event) {
     try {
-      noteEvent(session, event)
+      void noteEvent(session, event).catch(recordFailure)
     } catch (error) {
       recordFailure(error)
     }

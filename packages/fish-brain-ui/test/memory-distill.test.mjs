@@ -449,7 +449,7 @@ test('T6 legacy DB: distill disabled until explicit additive upgrade; old data i
     const up = await upgradeDistillSchema({ dataRoot: root })
     assert.ok(Array.isArray(up.upgraded) && up.upgraded.length >= 1)
     assert.deepEqual(up.distillTables, ['candidates', 'distill_progress'])
-    assert.deepEqual(up.distillProgressColumns, ['start_seq', 'start_initialized_at', 'start_source'])
+    assert.deepEqual(up.distillProgressColumns, ['start_seq', 'start_initialized_at', 'start_source', 'intervals_json'])
     assert.equal(up.scope.allSpaces, true)
     const up2 = await upgradeDistillSchema({ dataRoot: root })
     assert.equal(up2.upgraded.length, 0, 'repeat upgrade is a no-op')
