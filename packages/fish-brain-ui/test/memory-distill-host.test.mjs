@@ -302,6 +302,41 @@ test('auto trigger runs only for a live fish session with an active binding and 
   assert.equal(runs, 1)
 })
 
+test('auto trigger continues a batch with hasMore without new session events', async () => {
+  let handler = null
+  const agent = fakeAgent()
+  const ctx = fakeCtx({
+    agent,
+    on: (name, fn) => {
+      assert.equal(name, 'session/event')
+      handler = fn
+      return () => {}
+    }
+  })
+  const provider = {
+    findBinding: () => ({ spaceId: 'sp-1', binding: { status: 'active' } }),
+    getSpace: () => ({ spaceId: 'sp-1', ownerId: 'owner', status: 'active' })
+  }
+  let runs = 0
+  const results = [
+    { status: 'ok', hasMore: true, remaining: 1, remainingItems: 1 },
+    { status: 'ok', hasMore: false, remaining: 0, remainingItems: 0 }
+  ]
+  const service = {
+    distillRun: async () => {
+      runs += 1
+      return results.shift() || { status: 'no-op', hasMore: false, remaining: 0, remainingItems: 0 }
+    }
+  }
+  const trigger = installDistillAutoTrigger({ ctx, getProvider: () => provider, getService: async () => service })
+  handler({ id: 'session-1' }, { type: 'assistant/message' })
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  assert.equal(runs, 2)
+  assert.equal(trigger.state.runs, 2)
+  assert.equal(trigger.state.lastRemaining, 0)
+  trigger.dispose()
+})
+
 test('auto trigger skips standard sessions and worker sessions', async () => {
   let handler = null
   const standardCtx = fakeCtx({
