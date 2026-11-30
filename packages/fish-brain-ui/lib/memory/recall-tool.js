@@ -9,7 +9,7 @@
 //   that single bound space, never candidates and never the old Documents
 //   source.
 import { ERROR_CODES, fail } from './core.js'
-import { commitTurn } from './turn-budget.js'
+import { commitTurn, disposeBudgets } from './turn-budget.js'
 
 export const TOOL_NAME = 'fish_memory_recall'
 export const DEFAULT_LIMIT = 4
@@ -258,11 +258,13 @@ export async function recallFromService({ service, caller, input, config = {}, s
   }
 
   let result
+  // ownerId is the trusted, native-resolved session id — a per-session owner
+  // for ledger rotation, never a turn identity (the signal remains that).
   const committed = commitTurn({
     signal,
+    ownerId: caller && caller.session && caller.session.sessionId,
     items: selected.items,
     buildResult,
-    keyOf: evidenceKey,
     config: { maxChars }
   })
   if (committed && committed.stats.cancelled) {
@@ -342,7 +344,13 @@ export function toolDefinition(ctx, config = {}) {
 export function apply(ctx, config = {}) {
   const definition = toolDefinition(ctx, config)
   const dispose = ctx.tools.register(definition)
-  return typeof dispose === 'function' ? dispose : () => {}
+  return () => {
+    // Explicit release point (Codex #271): on plugin dispose, release every
+    // owned ledger and detach every native abort listener. No timer, no GC
+    // assumption.
+    disposeBudgets()
+    if (typeof dispose === 'function') dispose()
+  }
 }
 
 export const name = 'fish-memory-recall-tools'

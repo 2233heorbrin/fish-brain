@@ -10,7 +10,7 @@ import test from 'node:test'
 
 import { openProvider } from '../lib/memory/provider.js'
 import { createMemoryService } from '../lib/memory/service.js'
-import { inspectLedger, commitTurn } from '../lib/memory/turn-budget.js'
+import { inspectLedger, commitTurn, releaseTurn, disposeBudgets, activeLedgerCount } from '../lib/memory/turn-budget.js'
 import { apply, recallFromService, toolDefinition, TOOL_NAME } from '../lib/memory/recall-tool.js'
 
 const ISO = '2026-01-01T00:00:00.000Z'
@@ -77,25 +77,29 @@ test('same-turn calls share the cumulative budget; next turn gets a fresh ledger
   await rm(root, { recursive: true, force: true }).catch(() => {})
 })
 
-test('duplicate content in one turn is skipped; a new revision is admitted', async () => {
+test('same-turn repeat is NOT elided: no assumption that prior content is still in context', async () => {
+  // Codex #271 point 2: a shared signal does NOT prove a prior result was
+  // accepted into the model context or survived compaction. With budget to
+  // spare, a repeated call returns the SAME content again; the tool never omits
+  // content or emits a dangling pointer based on "already delivered".
   const { root, provider, service } = await setup(6, 300)
-  // Generous ceiling so budget exhaustion does not mask the dedup behaviour.
-  const config = { maxResultChars: 12000 }
+  const config = { maxResultChars: 30000 }
   const t = turnSignal()
   const a = await recallFromService({ service, caller: sessionCaller(), input: { query: '海豚', limit: 2 }, config, signal: t.signal })
   assert.ok(a.returned > 0)
   const aKeys = a.items.map((i) => `${i.source.sourceId}|${i.source.contentHash}|${i.revision}`)
   const b = await recallFromService({ service, caller: sessionCaller(), input: { query: '海豚', limit: 2 }, config, signal: t.signal })
-  // Everything returned in a is now a delivered version this turn, so b must
-  // skip those exact versions (duplicateOnly or reduced returned).
   const bKeys = b.items.map((i) => `${i.source.sourceId}|${i.source.contentHash}|${i.revision}`)
-  for (const key of aKeys) assert.equal(bKeys.includes(key), false, 'delivered version not repeated this turn')
-  // A new memory (different source/revision) is a new evidence key and passes
-  // even though previously delivered versions were skipped this turn.
+  assert.deepEqual(bKeys, aKeys, 'repeat call returns the same versions, not elided')
+  assert.equal(b.budget.duplicateOnly, undefined, 'no duplicateOnly elision flag is produced')
+  // Every returned item still carries its own complete, live source pointer.
+  for (const item of b.items) {
+    assert.ok(item.source && item.source.sourceId && item.memoryId, 'result keeps a real source/memory pointer')
+  }
+  // A fresh revision/source is still admitted alongside — nothing is suppressed.
   await seed(service, a.spaceId, '海豚新增记录', '海豚项目新增一条完全不同的来源资料。')
   const c = await recallFromService({ service, caller: sessionCaller(), input: { query: '海豚', limit: 8 }, config, signal: t.signal })
-  assert.ok(c.returned > 0, 'a fresh version/source is admitted, not suppressed as duplicate')
-  assert.equal(c.budget.duplicateOnly === undefined || c.budget.duplicateOnly === false, true)
+  assert.ok(c.returned > a.returned, 'a fresh version/source is admitted, nothing suppressed')
   provider.close()
   await rm(root, { recursive: true, force: true }).catch(() => {})
 })
@@ -132,6 +136,52 @@ test('cancelled turn never injects content and leaves no charge', async () => {
   )
   const snapshot = inspectLedger(t.signal)
   assert.equal(snapshot, undefined, 'cancelled turn created no ledger charge')
+  provider.close()
+  await rm(root, { recursive: true, force: true }).catch(() => {})
+})
+
+test('explicit release points: abort listener, releaseTurn, disposeBudgets, owner rotation', async () => {
+  const { root, provider, service } = await setup(4, 200)
+  const config = { maxResultChars: 3000 }
+
+  // (1) native abort edge releases the owned ledger and detaches the listener.
+  const t1 = turnSignal()
+  await recallFromService({ service, caller: sessionCaller(), input: { query: '海豚' }, config, signal: t1.signal })
+  assert.ok(inspectLedger(t1.signal), 'ledger owned before abort')
+  t1.abort()
+  assert.equal(inspectLedger(t1.signal), undefined, 'abort released the ledger')
+  assert.equal(releaseTurn(t1.signal), false, 'release is idempotent after abort')
+
+  // (2) explicit releaseTurn.
+  const t2 = turnSignal()
+  await recallFromService({ service, caller: sessionCaller(), input: { query: '海豚' }, config, signal: t2.signal })
+  assert.equal(releaseTurn(t2.signal), true)
+  assert.equal(inspectLedger(t2.signal), undefined)
+
+  // (3) owner rotation keeps only the newest two ledgers of one owner.
+  // Tested at the turn-budget layer: ownerId is the trusted session id passed
+  // into commitTurn; rotation is a ledger-lifecycle concern, not a query concern.
+  const rotated = []
+  for (let i = 0; i < 4; i += 1) {
+    const t = turnSignal()
+    commitTurn({
+      signal: t.signal,
+      ownerId: 'rotation-owner',
+      items: [{ memoryId: `m${i}`, source: { sourceId: `s${i}` }, revision: 1 }],
+      buildResult: (admitted, snap) => ({ items: admitted, budget: { usedChars: 0, ...snap } }),
+      config: { maxChars: 3000 }
+    })
+    rotated.push(t)
+  }
+  assert.equal(inspectLedger(rotated[0].signal), undefined, 'oldest owner ledger rotated out')
+  assert.equal(inspectLedger(rotated[1].signal), undefined, 'second-oldest owner ledger rotated out')
+  assert.ok(inspectLedger(rotated[2].signal), 'second-newest kept')
+  assert.ok(inspectLedger(rotated[3].signal), 'newest kept')
+
+  // (4) disposeBudgets releases everything still owned by this module.
+  const disposed = disposeBudgets()
+  assert.ok(disposed >= 2, 'dispose released the remaining ledgers')
+  assert.equal(activeLedgerCount(), 0, 'no owned ledger remains after dispose')
   provider.close()
   await rm(root, { recursive: true, force: true }).catch(() => {})
 })
@@ -180,11 +230,19 @@ test('commitTurn with no native signal keeps single-call behaviour (null)', () =
   assert.equal(receipt, null)
 })
 
-test('plugin apply still registers the tool with a dispose handle', async () => {
+test('plugin apply registers the tool; its dispose handle also releases budgets', async () => {
   const { ctx, registered } = fakeCtx({ sessionQuery: async () => ({ items: [] }), resolveSession: async () => ({ spaceId: 'sp-x' }) })
   const dispose = apply(ctx)
   assert.equal(registered.length, 1)
   assert.equal(registered[0].name, TOOL_NAME)
   assert.equal(typeof dispose, 'function')
+  // Leave one owned ledger, then confirm the plugin dispose handle clears it.
+  const t = turnSignal()
+  const { root, provider, service } = await setup(2, 100)
+  await recallFromService({ service, caller: sessionCaller(), input: { query: '海豚' }, config: { maxResultChars: 3000 }, signal: t.signal })
+  assert.ok(inspectLedger(t.signal))
   dispose()
+  assert.equal(inspectLedger(t.signal), undefined, 'plugin dispose released the owned ledger')
+  provider.close()
+  await rm(root, { recursive: true, force: true }).catch(() => {})
 })
