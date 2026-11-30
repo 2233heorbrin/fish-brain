@@ -9,6 +9,7 @@
 //   that single bound space, never candidates and never the old Documents
 //   source.
 import { ERROR_CODES, fail } from './core.js'
+import { commitTurn } from './turn-budget.js'
 
 export const TOOL_NAME = 'fish_memory_recall'
 export const DEFAULT_LIMIT = 4
@@ -207,7 +208,7 @@ export function selectRecallItems({ rows, query, limit, maxResultChars = DEFAULT
   }
 }
 
-export async function recallFromService({ service, caller, input, config = {} } = {}) {
+export async function recallFromService({ service, caller, input, config = {}, signal } = {}) {
   if (!service || typeof service.sessionQuery !== 'function') {
     fail(ERROR_CODES.STORAGE_UNAVAILABLE, 'built-in memory recall service unavailable')
   }
@@ -226,11 +227,11 @@ export async function recallFromService({ service, caller, input, config = {} } 
     maxExcerptChars: config.maxExcerptChars || DEFAULT_MAX_EXCERPT_CHARS
   })
 
-  let items = selected.items.slice()
-  let result
-  while (true) {
+  // buildResult folds the native-turn snapshot into the envelope so the final
+  // `budget.usedChars` counts every field that is really sent to the model.
+  const buildResult = (items, turn) => {
     const omitted = Math.max(0, selected.total - items.length - selected.deduped)
-    result = {
+    const result = {
       schema: 'fish-memory-recall-result-v1',
       spaceId: resolved.spaceId,
       query: normalized.query,
@@ -242,21 +243,48 @@ export async function recallFromService({ service, caller, input, config = {} } 
         usedChars: 0,
         truncated: selected.total > items.length,
         omitted,
-        deduped: selected.deduped
+        deduped: selected.deduped,
+        turn: turn ? {
+          shared: true,
+          maxChars: turn.maxChars,
+          usedChars: turn.usedChars,
+          calls: turn.calls
+        } : { shared: false }
       },
       items
     }
-    // Include the envelope and budget fields themselves in the hard cap.
     for (let index = 0; index < 4; index += 1) result.budget.usedChars = JSON.stringify(result).length
-    const renderedChars = JSON.stringify(result).length
-    if (renderedChars <= maxChars) break
-    if (items.length === 0) {
-      fail(ERROR_CODES.INVALID_ARGUMENT, 'maxResultChars is too small for the result envelope', {
-        maxChars,
-        actualChars: renderedChars
-      })
+    return result
+  }
+
+  let result
+  const committed = commitTurn({
+    signal,
+    items: selected.items,
+    buildResult,
+    keyOf: evidenceKey,
+    config: { maxChars }
+  })
+  if (committed && committed.stats.cancelled) {
+    fail(ERROR_CODES.SESSION_UNBOUND, 'recall turn was cancelled')
+  }
+  if (committed) {
+    result = committed.result
+  } else {
+    // No trustworthy native turn signal: original single-call behaviour.
+    let items = selected.items.slice()
+    while (true) {
+      result = buildResult(items, null)
+      const renderedChars = JSON.stringify(result).length
+      if (renderedChars <= maxChars) break
+      if (items.length === 0) {
+        fail(ERROR_CODES.INVALID_ARGUMENT, 'maxResultChars is too small for the result envelope', {
+          maxChars,
+          actualChars: renderedChars
+        })
+      }
+      items = items.slice(0, -1)
     }
-    items = items.slice(0, -1)
   }
 
   const finalBinding = await service.resolveSession(caller, null)
@@ -297,7 +325,10 @@ export function toolDefinition(ctx, config = {}) {
         fail(ERROR_CODES.STORAGE_UNAVAILABLE, 'fish brain memory service is not mounted')
       }
       const service = await memory.getService()
-      const result = await recallFromService({ service, caller: sessionCaller(identity), input: args, config })
+      // exec.signal is the native per-answer-turn AbortSignal: same object for
+      // every tool call in the turn, fresh object next turn. It is the only
+      // trustworthy same-turn identity for the shared budget ledger.
+      const result = await recallFromService({ service, caller: sessionCaller(identity), input: args, config, signal: exec && exec.signal })
       // Re-check after every await: preset/session identity may change while
       // the service is being resolved or the query is in flight.
       assertEligibleAgent(ctx, exec, config)
