@@ -1,15 +1,17 @@
 // SQLite storage provider for the built-in local memory core.
 // node:sqlite is imported lazily: merely loading this module never opens a
 // database or requires the built-in module on hosts that lack it.
-import { mkdir, readFile, writeFile, rename, access } from 'node:fs/promises'
+// Control-plane (spaces registry + session bindings) now lives in the single
+// owner provider-registry.js. This module keeps the built-in SQLite content
+// implementation and delegates all control methods to that registry.
+import { mkdir } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import {
-  CONTRACT_VERSION, ERROR_CODES, fail, normalizeSpaceRef, stableKey, generatedId,
-  assertRegistryRevision, assertSpaceWritable, sessionIdentity
+  CONTRACT_VERSION, ERROR_CODES, fail, stableKey, generatedId
 } from './core.js'
+import { createProviderRegistry, listRegistrySpaces } from './provider-registry.js'
 
-const REGISTRY_FILE = 'spaces.json'
 const SPACE_DIR = 'spaces'
 const DB_FILE = 'memory.sqlite3'
 
@@ -51,42 +53,6 @@ async function loadSqlite() {
 function ensureDataRoot(dataRoot) {
   if (!dataRoot || typeof dataRoot !== 'string') fail(ERROR_CODES.INVALID_ARGUMENT, 'dataRoot required')
   return resolve(dataRoot)
-}
-
-function normalizeRegistry(input) {
-  const registry = input && typeof input === 'object' ? input : {}
-  const spaces = Array.isArray(registry.spaces) ? registry.spaces : []
-  return {
-    ...registry,
-    schema: registry.schema || CONTRACT_VERSION,
-    revision: Number.isSafeInteger(registry.revision) && registry.revision >= 0 ? registry.revision : 0,
-    spaces: spaces.map((space) => ({
-      ...space,
-      status: space.status || 'active',
-      bindings: Array.isArray(space.bindings) ? space.bindings : []
-    }))
-  }
-}
-
-// The registry holds only space metadata and session bindings (no memory bodies).
-async function readRegistry(dataRoot) {
-  const path = join(dataRoot, REGISTRY_FILE)
-  try {
-    const parsed = JSON.parse(await readFile(path, 'utf8'))
-    if (!parsed || !Array.isArray(parsed.spaces)) throw new Error('registry missing spaces')
-    return normalizeRegistry(parsed)
-  } catch (error) {
-    if (/ENOENT/i.test(String(error?.message ?? error))) return { schema: CONTRACT_VERSION, revision: 0, spaces: [] }
-    fail(ERROR_CODES.STORAGE_CORRUPT, `registry unreadable: ${String(error?.message ?? error)}`)
-  }
-}
-
-async function writeRegistry(dataRoot, registry) {
-  await mkdir(dataRoot, { recursive: true })
-  const path = join(dataRoot, REGISTRY_FILE)
-  const tmp = `${path}.tmp`
-  await writeFile(tmp, JSON.stringify(registry, null, 2), 'utf8')
-  await rename(tmp, path)
 }
 
 function json(value) {
@@ -774,20 +740,18 @@ function withTxApi(db) {
   }
 }
 
-function bindingKey(input) {
-  return sessionIdentity(input.sessionId, input.sessionCreatedAt).sessionKey
-}
-
 export async function openProvider({ dataRoot, sqliteModule } = {}) {
   const root = ensureDataRoot(dataRoot)
   const mod = sqliteModule || await loadSqlite()
-  let registry = await readRegistry(root)
+  // The control plane (space registry + session bindings) has exactly one
+  // owner: provider-registry.js. This built-in provider delegates all of it.
+  const control = await createProviderRegistry({ dataRoot: root, backendId: 'builtin-sqlite' })
+  const registryApi = control.api
   const cache = new Map()
-  let registryQueue = Promise.resolve()
 
   async function dbFor(spaceId) {
     if (cache.has(spaceId)) return cache.get(spaceId)
-    const meta = registry.spaces.find((space) => space.spaceId === spaceId)
+    const meta = registryApi.getSpace(spaceId)
     if (!meta) fail(ERROR_CODES.SPACE_NOT_FOUND, `space not found: ${spaceId}`)
     const dir = join(root, SPACE_DIR, meta.spaceKey)
     await mkdir(dir, { recursive: true })
@@ -797,202 +761,6 @@ export async function openProvider({ dataRoot, sqliteModule } = {}) {
     return spaceDb
   }
 
-  // All registry writes share one promise chain inside one process. Every
-  // caller must pass expectedRevision; a stale caller gets REVISION_CONFLICT.
-  function mutateRegistry(expectedRevision, mutator) {
-    const run = async () => {
-      const before = registry.revision
-      assertRegistryRevision(expectedRevision, before)
-      const draft = normalizeRegistry(structuredClone(registry))
-      const result = await mutator(draft)
-      draft.revision = before + 1
-      await writeRegistry(root, draft)
-      registry = draft
-      return { result, revision: registry.revision }
-    }
-    const next = registryQueue.then(run, run)
-    registryQueue = next.catch(() => {})
-    return next
-  }
-
-  async function createSpace(refInput, options = {}) {
-    const ref = normalizeSpaceRef(refInput)
-    const existing = registry.spaces.find((space) => space.spaceKey === ref.spaceKey)
-    if (existing) return existing
-    const ownerId = String(options.ownerId || 'owner')
-    const meta = {
-      ...ref,
-      spaceId: `sp-${ref.spaceKey}`,
-      backendId: 'builtin-sqlite',
-      ownerId,
-      status: 'active',
-      createdAt: new Date().toISOString(),
-      revision: 0,
-      bindings: []
-    }
-    await mutateRegistry(registry.revision, (draft) => { draft.spaces.push(meta) })
-    return meta
-  }
-
-  function listSpaces() {
-    return registry.spaces.map((space) => structuredClone(space))
-  }
-
-  function getSpace(spaceId) {
-    const found = registry.spaces.find((space) => space.spaceId === spaceId)
-    return found ? structuredClone(found) : null
-  }
-
-  function getRevision() {
-    return registry.revision
-  }
-
-  function getBinding(spaceId, sessionId, sessionCreatedAt) {
-    const space = getSpace(spaceId)
-    if (!space) return null
-    const key = bindingKey({ sessionId, sessionCreatedAt })
-    return space.bindings.find((binding) => binding.sessionKey === key) || null
-  }
-
-  function findBinding(sessionId, sessionCreatedAt) {
-    const key = bindingKey({ sessionId, sessionCreatedAt })
-    let fallback = null
-    for (const space of registry.spaces) {
-      for (const binding of space.bindings) {
-        if (binding.sessionKey !== key) continue
-        if (binding.status === 'active') {
-          return { spaceId: space.spaceId, binding: structuredClone(binding), space: structuredClone(space) }
-        }
-        if (!fallback) fallback = { spaceId: space.spaceId, binding: structuredClone(binding), space: structuredClone(space) }
-      }
-    }
-    return fallback
-  }
-
-  async function bindSessionSpace(input) {
-    const identity = sessionIdentity(input.sessionId, input.sessionCreatedAt)
-    const spaceId = String(input.spaceId || '')
-    // The cross-space guard runs inside the same serialized registry transaction
-    // that performs the bind, and reads from the draft. A pre-transaction
-    // findBinding() treated historical unbound bindings as a fallback and
-    // wrongly blocked "unbind A -> bind B"; only an active binding on another
-    // space is a real conflict.
-    return mutateRegistry(input.expectedRevision, (draft) => {
-      const activeElsewhere = draft.spaces.find((item) => item.spaceId !== spaceId
-        && item.bindings.some((binding) => binding.sessionKey === identity.sessionKey && binding.status === 'active'))
-      if (activeElsewhere) {
-        fail(ERROR_CODES.REVISION_CONFLICT, 'session already bound to another space; use rebind', {
-          currentSpaceId: activeElsewhere.spaceId,
-          requestedSpaceId: spaceId
-        })
-      }
-      const space = draft.spaces.find((item) => item.spaceId === spaceId)
-      if (!space) fail(ERROR_CODES.SPACE_NOT_FOUND, 'space not found', { spaceId })
-      assertSpaceWritable(space)
-      const existing = space.bindings.find((binding) => binding.sessionKey === identity.sessionKey)
-      if (existing) {
-        if (existing.status === 'unbound') {
-          existing.status = 'active'
-          existing.boundAt = new Date().toISOString()
-          existing.unboundAt = null
-          existing.archivedAt = null
-        }
-        return { spaceId, binding: structuredClone(existing) }
-      }
-      const binding = {
-        bindingId: `bind-${identity.sessionKey}`,
-        sessionId: identity.sessionId,
-        sessionCreatedAt: identity.sessionCreatedAt,
-        sessionKey: identity.sessionKey,
-        spaceId,
-        status: 'active',
-        boundAt: new Date().toISOString(),
-        createdAt: input.createdAt || new Date().toISOString()
-      }
-      space.bindings.push(binding)
-      return { spaceId, binding: structuredClone(binding) }
-    })
-  }
-
-  async function rebindSessionSpace(input) {
-    const identity = sessionIdentity(input.sessionId, input.sessionCreatedAt)
-    const targetSpaceId = String(input.spaceId || '')
-    return mutateRegistry(input.expectedRevision, (draft) => {
-      const target = draft.spaces.find((item) => item.spaceId === targetSpaceId)
-      if (!target) fail(ERROR_CODES.SPACE_NOT_FOUND, 'space not found', { spaceId: targetSpaceId })
-      assertSpaceWritable(target)
-      let current = null
-      let currentSpace = null
-      for (const space of draft.spaces) {
-        const found = space.bindings.find((binding) => binding.sessionKey === identity.sessionKey && binding.status === 'active')
-        if (found) { current = found; currentSpace = space; break }
-      }
-      if (!current) fail(ERROR_CODES.SESSION_UNBOUND, 'session has no active binding')
-      if (input.expectedCreatedAt && current.createdAt !== input.expectedCreatedAt) {
-        fail(ERROR_CODES.REVISION_CONFLICT, 'binding createdAt is stale', {
-          expectedCreatedAt: input.expectedCreatedAt,
-          currentCreatedAt: current.createdAt
-        })
-      }
-      if (current.spaceId !== targetSpaceId) {
-        current.status = 'unbound'
-        current.unboundAt = new Date().toISOString()
-        const next = {
-          bindingId: `bind-${identity.sessionKey}-${draft.revision + 1}`,
-          sessionId: identity.sessionId,
-          sessionCreatedAt: identity.sessionCreatedAt,
-          sessionKey: identity.sessionKey,
-          spaceId: targetSpaceId,
-          status: 'active',
-          boundAt: new Date().toISOString(),
-          createdAt: new Date().toISOString()
-        }
-        target.bindings.push(next)
-        current = next
-      }
-      return { spaceId: targetSpaceId, binding: structuredClone(current) }
-    })
-  }
-
-  async function unbindSessionSpace(input) {
-    const identity = sessionIdentity(input.sessionId, input.sessionCreatedAt)
-    return mutateRegistry(input.expectedRevision, (draft) => {
-      let updated = null
-      for (const space of draft.spaces) {
-        for (const binding of space.bindings) {
-          if (binding.sessionKey !== identity.sessionKey || binding.status !== 'active') continue
-          if (input.expectedCreatedAt && binding.createdAt !== input.expectedCreatedAt) {
-            fail(ERROR_CODES.REVISION_CONFLICT, 'binding createdAt is stale', {
-              expectedCreatedAt: input.expectedCreatedAt,
-              currentCreatedAt: binding.createdAt
-            })
-          }
-          binding.status = 'unbound'
-          binding.unboundAt = new Date().toISOString()
-          updated = structuredClone(binding)
-        }
-      }
-      if (!updated) fail(ERROR_CODES.SESSION_UNBOUND, 'session has no active binding')
-      return { binding: updated }
-    })
-  }
-
-  async function archiveSpace(caller, spaceId) {
-    return mutateRegistry(caller.expectedRevision, (draft) => {
-      const space = draft.spaces.find((item) => item.spaceId === spaceId)
-      if (!space) fail(ERROR_CODES.SPACE_NOT_FOUND, 'space not found', { spaceId })
-      space.status = 'archived'
-      space.archivedAt = new Date().toISOString()
-      for (const binding of space.bindings) {
-        if (binding.status === 'active') {
-          binding.status = 'unbound'
-          binding.unboundAt = space.archivedAt
-          binding.archivedAt = space.archivedAt
-        }
-      }
-      return structuredClone(space)
-    })
-  }
 
   async function save(spaceId, apply) {
     if (typeof apply !== 'function') fail(ERROR_CODES.INVALID_ARGUMENT, 'apply function required')
@@ -1012,16 +780,17 @@ export async function openProvider({ dataRoot, sqliteModule } = {}) {
 
   return Object.freeze({
     dataRoot: root,
-    createSpace,
-    listSpaces,
-    getSpace,
-    getRevision,
-    getBinding,
-    findBinding,
-    bindSessionSpace,
-    rebindSessionSpace,
-    unbindSessionSpace,
-    archiveSpace,
+    // Control methods come from the single registry owner (provider-registry.js).
+    createSpace: registryApi.createSpace,
+    listSpaces: registryApi.listSpaces,
+    getSpace: registryApi.getSpace,
+    getRevision: registryApi.getRevision,
+    getBinding: registryApi.getBinding,
+    findBinding: registryApi.findBinding,
+    bindSessionSpace: registryApi.bindSessionSpace,
+    rebindSessionSpace: registryApi.rebindSessionSpace,
+    unbindSessionSpace: registryApi.unbindSessionSpace,
+    archiveSpace: registryApi.archiveSpace,
     createPerson: (spaceId, input) => save(spaceId, (tx) => tx.createPerson(spaceId, input)),
     updatePerson: (spaceId, input) => save(spaceId, (tx) => tx.updatePerson(spaceId, input)),
     listPersonAliases: (spaceId, personId) => read(spaceId, (tx) => tx.listPersonAliases(spaceId, personId)),
@@ -1053,11 +822,11 @@ export async function openProvider({ dataRoot, sqliteModule } = {}) {
 export async function upgradeSchema({ dataRoot, sqliteModule } = {}) {
   const root = ensureDataRoot(dataRoot)
   const mod = sqliteModule || await loadSqlite()
-  const registry = await readRegistry(root)
-  const scanned = registry.spaces.map((space) => space.spaceId)
+  const spaces = await listRegistrySpaces(root)
+  const scanned = spaces.map((space) => space.spaceId)
   const missing = []
   const created = []
-  for (const space of registry.spaces) {
+  for (const space of spaces) {
     const dir = join(root, SPACE_DIR, space.spaceKey)
     if (!existsSync(join(dir, DB_FILE))) continue
     const db = new mod.DatabaseSync(join(dir, DB_FILE))
@@ -1106,11 +875,11 @@ export async function upgradeSchema({ dataRoot, sqliteModule } = {}) {
 export async function upgradeDistillSchema({ dataRoot, sqliteModule } = {}) {
   const root = ensureDataRoot(dataRoot)
   const mod = sqliteModule || await loadSqlite()
-  const registry = await readRegistry(root)
-  const scanned = registry.spaces.map((space) => space.spaceId)
+  const spaces = await listRegistrySpaces(root)
+  const scanned = spaces.map((space) => space.spaceId)
   const missing = []
   const created = []
-  for (const space of registry.spaces) {
+  for (const space of spaces) {
     const dir = join(root, SPACE_DIR, space.spaceKey)
     if (!existsSync(join(dir, DB_FILE))) continue
     const db = new mod.DatabaseSync(join(dir, DB_FILE))

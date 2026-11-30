@@ -9,6 +9,8 @@
     "./client": "./lib/client.js",
     "./memory/core": "./lib/memory/core.js",
     "./memory/provider": "./lib/memory/provider.js",
+    "./memory/provider-registry": "./lib/memory/provider-registry.js",
+    "./memory/provider-factory": "./lib/memory/provider-factory.js",
     "./memory/service": "./lib/memory/service.js",
     "./memory/adapter": "./lib/memory/adapter.js",
     "./memory/recall-tool": "./lib/memory/recall-tool.js",

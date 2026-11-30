@@ -10,7 +10,7 @@
 //  - The feature is OFF by default. When disabled, no provider is opened and
 //    node:sqlite is never imported.
 import { ERROR_CODES, fail, MemoryCoreError, normalizeScope } from './core.js'
-import { openProvider, upgradeSchema, upgradeDistillSchema } from './provider.js'
+import { createProvider, getProviderCapabilities, runProviderUpgrade } from './provider-factory.js'
 import { createMemoryService } from './service.js'
 import { createHostSessionQuerySourceAdapter, createHostLlmModelAdapter, installDistillAutoTrigger } from './distill-host.js'
 
@@ -421,7 +421,10 @@ export function applyMemoryApi(ctx, config = {}) {
       // the native host adapters above are used (real sessionQuery + llm.stream).
       const info = distillAdapterInfo()
       const distillAdapters = { sourceAdapter: info.sourceAdapter, modelAdapter: info.modelAdapter }
-      servicePromise = openProvider({ dataRoot: config.dataRoot, sqliteModule: config.sqliteModule })
+      // Provider creation goes through the single factory registry. No config
+      // means the built-in default backend; an unknown backend id is rejected
+      // explicitly by the factory (no silent fallback, no raw sqlite import).
+      servicePromise = createProvider({ backendId: config.backendId, dataRoot: config.dataRoot, sqliteModule: config.sqliteModule })
         .then((p) => { provider = p; return createMemoryService(p, distillAdapters) })
     }
     return servicePromise
@@ -451,13 +454,19 @@ export function applyMemoryApi(ctx, config = {}) {
   function makeCapabilities() {
     if (!enabled) return CAP_DISABLED
     const binding = currentBinding()
+    // Declared capabilities come from the single provider factory. The fields
+    // are constants (no driver access, no I/O) and are never inferred from a
+    // SQLite/backend object. Top-level fields are kept for existing callers.
+    const declared = getProviderCapabilities({ backendId: config.backendId })
     return {
       enabled: true,
-      contract: 'built-in-local-memory',
-      backend: 'builtin-sqlite',
-      schema: 'memory-core-v1',
-      write: true,
-      scopes: ['management', 'space-view', 'session'],
+      contract: declared.contract,
+      backend: declared.provider.backendId,
+      schema: declared.schema,
+      write: declared.write,
+      scopes: [...declared.scopes],
+      provider: declared.provider,
+      optional: declared.optional,
       session: {
         available: Boolean(binding.service),
         remoteAccess: Boolean(binding.remoteAccess),
@@ -468,12 +477,7 @@ export function applyMemoryApi(ctx, config = {}) {
           && typeof binding.service.readEvent === 'function'
         )
       },
-      schemaUpgrade: {
-        available: true,
-        mode: 'additive-tables-only',
-        scope: 'data-root',
-        allSpaces: true
-      },
+      schemaUpgrade: { ...declared.schemaUpgrade },
       distill: (() => {
         const info = distillAdapterInfo()
         return {
@@ -599,7 +603,7 @@ export function applyMemoryApi(ctx, config = {}) {
       // though the host resolver routed this call to a management URL.
       run: async (service, caller) => {
         service.assertManagementScope(caller)
-        return { ok: true, ...(await upgradeSchema({ dataRoot: config.dataRoot, sqliteModule: config.sqliteModule })) }
+        return { ok: true, ...(await runProviderUpgrade('schema', { backendId: config.backendId, dataRoot: config.dataRoot, sqliteModule: config.sqliteModule })) }
       }
     },
     // ---- incremental distill ---------------------------------------------
@@ -612,7 +616,7 @@ export function applyMemoryApi(ctx, config = {}) {
       // before any table is created.
       run: async (service, caller) => {
         service.assertManagementScope(caller)
-        return { ok: true, ...(await upgradeDistillSchema({ dataRoot: config.dataRoot, sqliteModule: config.sqliteModule })) }
+        return { ok: true, ...(await runProviderUpgrade('distillSchema', { backendId: config.backendId, dataRoot: config.dataRoot, sqliteModule: config.sqliteModule })) }
       }
     },
     '/distill/candidates': {
