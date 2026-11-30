@@ -35,9 +35,20 @@
 //   compaction, so it never treats "already delivered" as a reason to omit
 //   content or emit a dangling source pointer. Every result carries its own
 //   complete source/memoryId/revision pointers.
-// - The only shared-turn effect is the cumulative CHARACTER budget: once the
-//   ceiling is genuinely spent, an empty result with exhausted=true is returned
-//   (a stated capability limit, not an assumption that content was delivered).
+// - The only shared-turn effect is the cumulative CHARACTER budget. EVERY
+//   result actually handed back to the model is charged by the exact character
+//   count of its final serialization — including empty / exhausted /
+//   budget-only envelopes. A response is never free: a caller cannot keep
+//   emitting metadata-only JSON to dodge the ceiling (Codex #273 point 3).
+//   When the ceiling cannot fit even the minimal honest envelope, the tool
+//   switches to a bounded "stop" signal (compact empty envelope, exhausted=true
+//   with zero content fields) and charges that envelope too, so the number of
+//   such responses is itself bounded by the ceiling and the ledger genuinely
+//   reaches the cap. No open-ended free metadata stream.
+// - The charge uses `JSON.stringify(result).length` (the same bytes the model
+//   sees after render), converged with the self-referential budget.usedChars
+//   field; tests verify the SUM of every returned JSON length equals the
+//   ledger usedChars, not just the self-reported field.
 // - Identity/space isolation: each signal is its own ledger; a binding switch
 //   re-queries the current bound space and never reuses a cached result; the
 //   budget is per-turn, so switching binding cannot reset the ceiling.
@@ -137,6 +148,30 @@ export function inspectLedger(signal) {
 }
 
 /**
+ * Converge the self-referential budget.usedChars field so that
+ *   reported usedChars = priorUsed + JSON.stringify(result).length
+ * holds on the FINAL bytes handed to the model. `result.budget.usedChars`
+ * is set here (not by the builder) so a single authoritative charge path
+ * covers content, empty and exhausted envelopes alike (Codex #273 point 3).
+ * @returns {{result:object, renderedChars:number, totalUsed:number, converged:boolean}}
+ */
+export function convergeCharge(result, priorUsed) {
+  let used = priorUsed
+  let renderedChars = 0
+  let converged = false
+  for (let index = 0; index < 16; index += 1) {
+    result.budget.usedChars = used
+    renderedChars = JSON.stringify(result).length
+    const next = priorUsed + renderedChars
+    if (next === used) { converged = true; break }
+    used = next
+  }
+  result.budget.usedChars = used
+  renderedChars = JSON.stringify(result).length
+  return { result, renderedChars, totalUsed: used, converged }
+}
+
+/**
  * Atomically decide and commit one recall result for the native turn.
  *
  * @param {object}   args
@@ -144,9 +179,8 @@ export function inspectLedger(signal) {
  * @param {string}   [args.ownerId]   trusted session id used for owner rotation
  * @param {Array}    args.items       selected candidate items in final order
  * @param {Function} args.buildResult (admittedItems, turnSnapshot) => full
- *                                     result object, synchronous; it folds the
- *                                     turn snapshot into budget so the final
- *                                     `budget.usedChars` counts every field.
+ *                                     result object, synchronous; every field
+ *                                     except budget.usedChars is final here.
  * @param {object}   args.config      trusted plugin config: { maxChars }
  * @returns {null|{result:object|null, stats:object}} null when there is no
  *          trustworthy native signal (caller keeps single-call behaviour).
@@ -158,49 +192,48 @@ export function commitTurn({ signal, ownerId, items, buildResult, config = {} })
     releaseTurn(signal)
     return {
       result: null,
-      stats: { nativeLedger: true, cancelled: true, admitted: 0 }
+      stats: { nativeLedger: true, cancelled: true, admitted: 0, charged: 0 }
     }
   }
   const ceiling = Number.isSafeInteger(config.maxChars) && config.maxChars > 0
     ? config.maxChars
     : 0
   const ledger = getOrCreate(signal, ceiling, ownerId)
-  const remaining = Math.max(0, ledger.maxChars - ledger.usedChars)
-  const snapshotBefore = { maxChars: ledger.maxChars, usedChars: ledger.usedChars, calls: ledger.calls }
+  const priorUsed = ledger.usedChars
+  const snapshotBefore = { maxChars: ledger.maxChars, usedChars: priorUsed, calls: ledger.calls }
 
-  // Converge on the full serialized result fitting the remaining same-turn
-  // budget. No cross-call elision: `items` are admitted as-is (only trimmed to
-  // fit the character ceiling), never filtered by what a previous call handed
-  // back. A repeat therefore returns the same content while budget remains.
+  // Converge every candidate (from all items down to empty) against the SAME
+  // cumulative rule: charge = final serialized length. No cross-call elision:
+  // items are admitted as-is (only trimmed to fit), never filtered by what a
+  // previous call handed back. A repeat returns the same content while budget
+  // remains.
   let admitted = (items || []).slice()
-  let result = null
-  let renderedChars = 0
+  let packed = null
   for (;;) {
-    result = buildResult(admitted, snapshotBefore)
-    renderedChars = JSON.stringify(result).length
-    if (renderedChars <= remaining) break
+    const result = buildResult(admitted, snapshotBefore)
+    const charge = convergeCharge(result, priorUsed)
+    if (charge.totalUsed <= ledger.maxChars) {
+      packed = { result, charge, admitted: admitted.length }
+      break
+    }
     if (admitted.length === 0) break
     admitted = admitted.slice(0, -1)
   }
 
-  // Honesty gate: never report used <= max while handing back content that does
-  // not fit. When even the empty envelope cannot fit the remaining budget,
-  // return an empty-items result and do NOT charge the ledger (no memory
-  // content is injected), with exhausted=true. This is a real capability limit,
-  // not an elision based on assumed delivery.
-  const fits = admitted.length > 0 && renderedChars <= remaining
-  if (!fits) {
-    const empty = buildResult([], snapshotBefore)
-    empty.budget.exhausted = true
-    for (let index = 0; index < 4; index += 1) empty.budget.usedChars = JSON.stringify(empty).length
-    ledger.calls += 1
+  if (!packed) {
+    // Even the empty envelope cannot fit the remaining budget. A normal turn
+    // never reaches here because the ceiling is fixed at getOrCreate. Guard
+    // against a too-small/trust-broken ceiling: stop with NO model-visible
+    // content, charge nothing (there is no delivered result), and tell the
+    // caller to fail closed. No unbounded free metadata stream is possible.
     return {
-      result: empty,
+      result: null,
       stats: {
         nativeLedger: true,
         cancelled: false,
         admitted: 0,
-        renderedChars: JSON.stringify(empty).length,
+        budgetTooSmall: true,
+        renderedChars: 0,
         charged: 0,
         usedChars: ledger.usedChars,
         maxChars: ledger.maxChars,
@@ -211,23 +244,43 @@ export function commitTurn({ signal, ownerId, items, buildResult, config = {} })
     }
   }
 
+  // Honest "spent" envelope: when items were all trimmed but the empty
+  // envelope still fits, flag exhausted=true and STILL charge its real bytes.
+  if (packed.admitted === 0 && items.length > 0) {
+    packed.result.budget.exhausted = true
+    const re = convergeCharge(packed.result, priorUsed)
+    if (re.totalUsed > ledger.maxChars) {
+      return {
+        result: null,
+        stats: {
+          nativeLedger: true, cancelled: false, admitted: 0,
+          budgetTooSmall: true, renderedChars: 0, charged: 0,
+          usedChars: ledger.usedChars, maxChars: ledger.maxChars,
+          remainingChars: Math.max(0, ledger.maxChars - ledger.usedChars),
+          exhausted: true, calls: ledger.calls
+        }
+      }
+    }
+    packed = { result: re.result, charge: re, admitted: 0 }
+  }
+
   // Single atomic commit: charge the exact serialized size of what is really
-  // handed to the model. No delivered-version map is kept — the tool never
-  // assumes a prior result is still in the model's usable context.
-  ledger.usedChars += renderedChars
+  // handed to the model — including empty/exhausted/budget-only envelopes.
+  ledger.usedChars += packed.charge.renderedChars
   ledger.calls += 1
   return {
-    result,
+    result: packed.result,
     stats: {
       nativeLedger: true,
       cancelled: false,
-      admitted: admitted.length,
-      renderedChars,
-      charged: renderedChars,
+      admitted: packed.admitted,
+      renderedChars: packed.charge.renderedChars,
+      charged: packed.charge.renderedChars,
       usedChars: ledger.usedChars,
       maxChars: ledger.maxChars,
       remainingChars: Math.max(0, ledger.maxChars - ledger.usedChars),
-      exhausted: false,
+      exhausted: packed.admitted === 0 && items.length > 0,
+      converged: packed.charge.converged,
       calls: ledger.calls
     }
   }

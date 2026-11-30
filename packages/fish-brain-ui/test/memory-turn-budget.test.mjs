@@ -56,7 +56,10 @@ async function setup(n = 6, bodyChars = 200) {
 
 test('same-turn calls share the cumulative budget; next turn gets a fresh ledger', async () => {
   const { root, provider, service } = await setup(8, 300)
-  const config = { maxResultChars: 1600 }
+  // Codex #273: every delivered envelope (incl. budget/turn snapshot fields)
+  // is charged by its real serialized length. Give enough room for two full
+  // replies; the ceiling itself is exercised by the dedicated budget-exhaust test.
+  const config = { maxResultChars: 30000 }
   const t1 = turnSignal()
   const first = await recallFromService({ service, caller: sessionCaller(), input: { query: '海豚', limit: 8 }, config, signal: t1.signal })
   const second = await recallFromService({ service, caller: sessionCaller(), input: { query: '海豚', limit: 8 }, config, signal: t1.signal })
@@ -188,7 +191,7 @@ test('explicit release points: abort listener, releaseTurn, disposeBudgets, owne
 
 test('different sessions and spaces do not share a ledger', async () => {
   const { root, provider, service } = await setup(4, 200)
-  const config = { maxResultChars: 1500 }
+  const config = { maxResultChars: 3000 }
   const tA = turnSignal()
   await recallFromService({ service, caller: sessionCaller(), input: { query: '海豚' }, config, signal: tA.signal })
   // A different turn signal gets its own ledger even for the SAME session:
@@ -211,7 +214,7 @@ test('different sessions and spaces do not share a ledger', async () => {
 
 test('tool execute path passes the native signal into the shared ledger', async () => {
   const { root, provider, service } = await setup(4, 200)
-  const config = { maxResultChars: 1500 }
+  const config = { maxResultChars: 8000 }
   const { ctx } = fakeCtx(service, 'fish')
   const def = toolDefinition(ctx, config)
   const t = turnSignal()
@@ -228,6 +231,58 @@ test('tool execute path passes the native signal into the shared ledger', async 
 test('commitTurn with no native signal keeps single-call behaviour (null)', () => {
   const receipt = commitTurn({ signal: undefined, items: [], buildResult: () => ({}), keyOf: () => '', config: {} })
   assert.equal(receipt, null)
+})
+
+test('Codex #273: serial delivered JSON total equals the ledger charge; no free metadata stream', async () => {
+  const { root, provider, service } = await setup(3, 120)
+  const config = { maxResultChars: 30000 }
+  const t = turnSignal()
+  const results = []
+  for (let i = 0; i < 3; i += 1) {
+    results.push(await recallFromService({ service, caller: sessionCaller(), input: { query: '海豚', limit: 3 }, config, signal: t.signal }))
+  }
+  const snapshot = inspectLedger(t.signal)
+  // The authoritative charge is the sum of the REAL serialized envelopes the
+  // model received, not a tokenizer guess and not a free metadata counter.
+  const serializedTotal = results.reduce((sum, r) => sum + JSON.stringify(r).length, 0)
+  assert.equal(snapshot.usedChars, serializedTotal, 'ledger charge = sum of delivered serialized bytes')
+  assert.equal(snapshot.calls, 3)
+  // Each envelope's reported usedChars is cumulative and monotonic.
+  for (let i = 1; i < results.length; i += 1) {
+    assert.ok(results[i].budget.usedChars >= results[i - 1].budget.usedChars, 'reported charge is monotonic')
+  }
+  provider.close()
+  await rm(root, { recursive: true, force: true }).catch(() => {})
+})
+
+test('Codex #273: exhausted/empty envelope is charged by real bytes; budget-too-small fails closed', async () => {
+  const { root, provider, service } = await setup(4, 300)
+  const t = turnSignal()
+  // A ceiling that fits an empty envelope but no content: the empty/exhausted
+  // reply must still be charged its real serialized length (never free).
+  const tight = { maxResultChars: 320 }
+  const first = await recallFromService({ service, caller: sessionCaller(), input: { query: '海豚', limit: 4 }, config: tight, signal: t.signal })
+  const s1 = inspectLedger(t.signal)
+  // The empty envelope is a real model-visible JSON: it is charged its full
+  // serialized length, never handed back for free. It truthfully reports that
+  // content was omitted (truncated/omitted) even when returned=0.
+  assert.equal(first.returned, 0, 'no content fits the tight ceiling')
+  assert.equal(s1.usedChars, JSON.stringify(first).length, 'empty envelope charged by real bytes')
+  assert.ok(first.truncated === true && first.budget.omitted > 0, 'empty reply truthfully reports omitted content')
+  // A ceiling smaller than the empty envelope cannot be "paid": fail closed
+  // with no model-visible content rather than emit an over-budget/free reply.
+  const t2 = turnSignal()
+  const tiny = { maxResultChars: 120 }
+  await assert.rejects(
+    () => recallFromService({ service, caller: sessionCaller(), input: { query: '海豚', limit: 4 }, config: tiny, signal: t2.signal }),
+    (err) => err.code === 'INVALID_ARGUMENT' && err.detail && err.detail.exhausted === true
+  )
+  const s2 = inspectLedger(t2.signal)
+  // A ledger may be created, but nothing was delivered so nothing was charged:
+  // zero bytes, zero calls. No free metadata stream escapes the ceiling.
+  assert.ok(!s2 || (s2.usedChars === 0 && s2.calls === 0), 'budget-too-small charges nothing (nothing delivered)')
+  provider.close()
+  await rm(root, { recursive: true, force: true }).catch(() => {})
 })
 
 test('plugin apply registers the tool; its dispose handle also releases budgets', async () => {

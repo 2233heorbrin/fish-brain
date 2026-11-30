@@ -9,7 +9,7 @@
 //   that single bound space, never candidates and never the old Documents
 //   source.
 import { ERROR_CODES, fail } from './core.js'
-import { commitTurn, disposeBudgets } from './turn-budget.js'
+import { commitTurn, convergeCharge, disposeBudgets } from './turn-budget.js'
 
 export const TOOL_NAME = 'fish_memory_recall'
 export const DEFAULT_LIMIT = 4
@@ -227,11 +227,15 @@ export async function recallFromService({ service, caller, input, config = {}, s
     maxExcerptChars: config.maxExcerptChars || DEFAULT_MAX_EXCERPT_CHARS
   })
 
-  // buildResult folds the native-turn snapshot into the envelope so the final
-  // `budget.usedChars` counts every field that is really sent to the model.
+  // buildResult folds the native-turn snapshot into the envelope. It leaves
+  // `budget.usedChars` at 0; commitTurn's convergeCharge sets the single
+  // authoritative value (priorUsed + final serialized length) so that empty /
+  // exhausted / budget-only envelopes are charged by the same rule as content
+  // (Codex #273 point 3). No delivered-version elision: every repeat gets the
+  // same items while budget remains; no dangling pointer is emitted.
   const buildResult = (items, turn) => {
     const omitted = Math.max(0, selected.total - items.length - selected.deduped)
-    const result = {
+    return {
       schema: 'fish-memory-recall-result-v1',
       spaceId: resolved.spaceId,
       query: normalized.query,
@@ -253,8 +257,6 @@ export async function recallFromService({ service, caller, input, config = {}, s
       },
       items
     }
-    for (let index = 0; index < 4; index += 1) result.budget.usedChars = JSON.stringify(result).length
-    return result
   }
 
   let result
@@ -270,19 +272,38 @@ export async function recallFromService({ service, caller, input, config = {}, s
   if (committed && committed.stats.cancelled) {
     fail(ERROR_CODES.SESSION_UNBOUND, 'recall turn was cancelled')
   }
+  if (committed && committed.stats.budgetTooSmall) {
+    // Bounded stop: the trusted ceiling cannot fit even a minimal honest
+    // envelope. Fail closed with no model-visible content. No free metadata
+    // stream, no uncharged repeated response, no report of a strict total cap
+    // the host cannot enforce. The caller may retry next turn (fresh signal).
+    fail(ERROR_CODES.INVALID_ARGUMENT, 'recall turn budget exhausted: no room for a minimal response', {
+      maxChars,
+      usedChars: committed.stats.usedChars,
+      remainingChars: committed.stats.remainingChars,
+      exhausted: true,
+      nextTurn: 'a new answer turn gets a fresh budget'
+    })
+  }
   if (committed) {
     result = committed.result
   } else {
-    // No trustworthy native turn signal: original single-call behaviour.
+    // No trustworthy native turn signal (direct/from a non-agent caller): the
+    // host contract is that a real agent loop ALWAYS supplies exec.signal, so
+    // this branch is a single-call compatibility path, NOT the shared-turn
+    // budget. budget.turn.shared=false makes that explicit to the model — no
+    // silent bypass while claiming a same-turn limit. Converge the same way so
+    // usedChars is the true serialized length of the single call.
     let items = selected.items.slice()
     while (true) {
       result = buildResult(items, null)
-      const renderedChars = JSON.stringify(result).length
-      if (renderedChars <= maxChars) break
+      const converged = convergeCharge(result, 0)
+      result = converged.result
+      if (converged.totalUsed <= maxChars) break
       if (items.length === 0) {
         fail(ERROR_CODES.INVALID_ARGUMENT, 'maxResultChars is too small for the result envelope', {
           maxChars,
-          actualChars: renderedChars
+          actualChars: converged.renderedChars
         })
       }
       items = items.slice(0, -1)
