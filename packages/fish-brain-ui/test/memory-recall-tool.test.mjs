@@ -211,6 +211,32 @@ test('recall tool rejects standard preset and seeded or delegated sessions', asy
   await assert.rejects(() => def.execute({ query: '海豚' }, { agent: seeded }), (err) => err.code === 'SESSION_UNBOUND')
   const worker = fakeAgent('fish', { delegationDepth: 1 })
   await assert.rejects(() => def.execute({ query: '海豚' }, { agent: worker }), (err) => err.code === 'SESSION_UNBOUND')
+  const child = fakeAgent('fish', { parentSession: 'parent-session' })
+  await assert.rejects(() => def.execute({ query: '海豚' }, { agent: child }), (err) => err.code === 'SESSION_UNBOUND')
+  const descendant = fakeAgent('fish', { origin: 'subagent' })
+  await assert.rejects(() => def.execute({ query: '海豚' }, { agent: descendant }), (err) => err.code === 'SESSION_UNBOUND')
+})
+
+test('root fish session accepts omitted delegationDepth and explicit 0', async () => {
+  const service = {
+    resolveSession: async () => ({ spaceId: 'space-a' }),
+    sessionQuery: async () => ({ items: [] })
+  }
+  const ctx = {
+    agentPresets: { composedPreset: (agentCtx) => (agentCtx && agentCtx.preset) || 'standard' },
+    fishBrainMemory: { getService: async () => service },
+    get(name) { return this[name] }
+  }
+  const def = toolDefinition(ctx)
+
+  const omitted = fakeAgent('fish', { agentPreset: 'standard' })
+  delete omitted.session.header.delegationDepth
+  const omittedResult = await def.execute({ query: '海豚' }, { agent: omitted })
+  assert.equal(omittedResult.returned, 0)
+
+  const explicitZero = fakeAgent('fish', { agentPreset: 'standard', delegationDepth: 0 })
+  const zeroResult = await def.execute({ query: '海豚' }, { agent: explicitZero })
+  assert.equal(zeroResult.returned, 0)
 })
 
 test('final result JSON, including envelope and budget, respects the hard character cap', async () => {

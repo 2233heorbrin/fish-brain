@@ -41,7 +41,14 @@ function assertEligibleAgent(ctx, exec, config) {
     fail(ERROR_CODES.SESSION_UNBOUND, 'fish_memory_recall requires a live agent session')
   }
   const header = agent.session.header
-  if (header.isSeeded === true || header.parentSession || header.origin === 'subagent' || header.delegationDepth !== 0) {
+  // rc.5 SessionHeader.delegationDepth is optional: a root session may omit it
+  // entirely, and delegationDepthOf() treats that as 0. Only a positive depth
+  // (or a malformed value) is a subagent.
+  const delegationDepth = header.delegationDepth
+  const invalidDepth = delegationDepth !== undefined
+    && (!Number.isSafeInteger(delegationDepth) || delegationDepth < 0)
+  const hasPositiveDepth = typeof delegationDepth === 'number' && delegationDepth > 0
+  if (header.isSeeded === true || header.parentSession || header.origin === 'subagent' || invalidDepth || hasPositiveDepth) {
     fail(ERROR_CODES.SESSION_UNBOUND, 'fish_memory_recall is unavailable to subagent or seeded sessions')
   }
   const sessionId = String(header.id || (agent.session.id || '')).trim()
