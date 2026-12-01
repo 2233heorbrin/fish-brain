@@ -48,6 +48,7 @@
     bindingRevision: null,// GET /revision 取到的当前 registry revision，绑定写操作的 expectedRevision
     bindingCreatedAt: null,// 最近一次 bind/rebind 返回的 binding.createdAt，供 rebind/unbind 的 expectedCreatedAt
     viewMode: 'manage',   // manage（可写） | view（space-view 只读浏览，走 /view/*）
+    drawerPage: 'manage', // manage（记忆管理） | switch（同一抽屉内的更换记忆插件查看页）
     reqEpoch: 0,          // 请求代际号：会话/范围切换或新请求发起时递增，迟到响应不得覆盖新状态
     msgPreview: { beforeSeq: null, nextBeforeSeq: null, hasMore: false, messages: [], loading: false },
     selectedMessage: null,// 用户在来源消息选择器中选中的一条（{seq,messageId,role,time,excerpt}）
@@ -1594,8 +1595,84 @@
     return '未绑定'
   }
 
+  // ---------- 记忆插件（全局设置）----------
+  // 显示名称只由真实 backendId 映射；能力事实一律来自 /capabilities，
+  // 不硬编码“已兼容”，不新建配置/注册表，不把测试替身或参考仓当已接入插件。
+  function providerDisplayName() {
+    var cap = S.capabilities || {}
+    var prov = cap.provider || {}
+    var backend = cap.backend || prov.backendId || ''
+    if (backend === 'builtin-sqlite') return '内置本地记忆'
+    return backend || '未获取已登记实现'
+  }
+
+  function renderPluginSwitch() {
+    var dw = $('memDrawer')
+    clear(dw)
+    var head = el('div', 'dw-head')
+    var back = el('button', 'd-btn dw-back', '← 记忆管理')
+    back.type = 'button'
+    back.addEventListener('click', backToManage)
+    head.appendChild(back)
+    head.appendChild(el('h2', '', '更换记忆插件'))
+    var close = el('button', 'dw-close', '×')
+    close.type = 'button'
+    close.addEventListener('click', closeDrawer)
+    head.appendChild(close)
+    dw.appendChild(head)
+
+    dw.appendChild(el('div', 'dw-note', '全局设置 · 更换影响所有现有空间和以后新建空间；各空间记忆数据、身份与召回范围仍保持隔离。'))
+    dw.appendChild(el('div', 'dw-note', '步骤：选择插件 → 处理记忆 → 确认更换。本页仅提供第一步的查看；后续步骤尚未实现，不提供可提交表单。'))
+
+    var cap = S.capabilities || {}
+    var prov = cap.provider || {}
+    var backend = cap.backend || prov.backendId || ''
+    var sCur = el('div', 'dw-sec mem-provider-sec')
+    sCur.appendChild(el('h4', '', '当前插件（全局）'))
+    sCur.appendChild(plugin('当前：' + providerDisplayName() + (backend ? '（' + backend + '）' : ''), !!cap.enabled, cap.enabled ? '当前使用' : '未启用 / 能力未获取'))
+    if (cap.enabled && backend) {
+      sCur.appendChild(dwkv('契约', cap.contract || '—'))
+      sCur.appendChild(dwkv('存储', cap.schema || '—'))
+      sCur.appendChild(dwkv('写入', cap.write ? '开启' : '关闭'))
+      if (prov.callbackMode) sCur.appendChild(dwkv('事务回调', prov.callbackMode))
+    } else {
+      sCur.appendChild(el('div', 'dw-note', '未能从真实 capabilities 读取已登记实现；不臆造“已兼容”。请检查能力接口后重试。'))
+    }
+    sCur.appendChild(el('div', 'dw-note', '显示名称由真实 backendId 映射；本页不新建配置或注册表，不把测试替身、HTTP/MCP 示例或 PowerContext 参考当作已接入插件。'))
+    dw.appendChild(sCur)
+
+    var sNone = el('div', 'dw-sec mem-provider-sec')
+    sNone.appendChild(el('h4', '', '其他可用插件'))
+    sNone.appendChild(el('div', 'dw-note', '暂无其他可用记忆插件：当前仅登记内置本地记忆（builtin-sqlite）。HTTP/MCP、PowerContext 等均为参考或未接入，不在正式可选列表中。'))
+    dw.appendChild(sNone)
+
+    var acts = el('div', 'd-actions')
+    var cancel = el('button', 'd-btn', '返回')
+    cancel.type = 'button'
+    cancel.addEventListener('click', backToManage)
+    acts.appendChild(cancel)
+    var next = el('button', 'd-btn', '下一步')
+    next.type = 'button'
+    next.disabled = true
+    acts.appendChild(next)
+    dw.appendChild(acts)
+    dw.appendChild(el('div', 'dw-note', '下一步已禁用：暂无其他可用记忆插件，无法继续更换。'))
+
+    try { if (back.focus) back.focus() } catch (_) {}
+  }
+
+  function openPluginSwitch() {
+    S.drawerPage = 'switch'
+    renderDrawer()
+  }
+  function backToManage() {
+    S.drawerPage = 'manage'
+    renderDrawer()
+  }
+
   // ---------- 管理抽屉 ----------
   function renderDrawer() {
+    if (S.drawerPage === 'switch') { renderPluginSwitch(); return }
     var dw = $('memDrawer')
     clear(dw)
     var head = el('div', 'dw-head')
@@ -1732,11 +1809,18 @@
     s1.appendChild(dwkv('写入', S.source === 'local' ? '开启（本地项目空间，来源+当前版本+历史同事务）' : '关闭（readOnly / writebackMode=off）'))
     dw.appendChild(s1)
 
-    var s2 = el('div', 'dw-sec')
-    s2.appendChild(el('h4', '', '记忆插件'))
-    s2.appendChild(plugin('只读记忆投影（events-projection）', S.source === 'readonly', S.source === 'readonly' ? '当前' : '可选'))
-    s2.appendChild(plugin('内置本地核心（SQLite）', S.memEnabled, S.memEnabled ? '可选 · 已启用' : '未接入 / 未绑定'))
-    s2.appendChild(el('div', 'dw-note', '本页不执行安装、切换插件或迁移真实数据。'))
+    var s2 = el('div', 'dw-sec mem-provider-sec')
+    s2.appendChild(el('h4', '', '记忆插件 · 全局设置'))
+    s2.appendChild(el('div', 'dw-note', '全局统一使用一个记忆插件，适用于所有现有空间和以后新建空间；各空间记忆数据仍独立管理。'))
+    s2.appendChild(plugin('只读记忆投影（events-projection）', S.source === 'readonly', S.source === 'readonly' ? '只读来源' : '历史来源'))
+    var s2cap = S.capabilities || {}
+    var s2backend = s2cap.backend || (s2cap.provider && s2cap.provider.backendId) || ''
+    s2.appendChild(plugin('当前：' + providerDisplayName() + (s2backend ? '（' + s2backend + '）' : ''), S.memEnabled, S.memEnabled ? '当前使用' : '未接入 / 未绑定'))
+    var chg = el('button', 'd-btn', '更换记忆插件')
+    chg.type = 'button'
+    chg.addEventListener('click', openPluginSwitch)
+    s2.appendChild(chg)
+    s2.appendChild(el('div', 'dw-note', '更换页仅作查看，本页不执行安装、切换插件或迁移真实数据。'))
     dw.appendChild(s2)
 
     var s3 = el('div', 'dw-sec')
@@ -1790,11 +1874,13 @@
     return row
   }
   function closeDrawer() {
+    S.drawerPage = 'manage'
     $('memDrawer').hidden = true
     var m = $('memDrawer').previousElementSibling
     if (m && m.classList.contains('mem-mask')) m.remove()
   }
   function openDrawer() {
+    S.drawerPage = 'manage'
     renderDrawer()
     var dw = $('memDrawer')
     var mask = el('div', 'mem-mask')
@@ -1821,6 +1907,15 @@
     } catch (_) {}
   })
   $('memManage').addEventListener('click', openDrawer)
+  // Esc：更换页先返回记忆管理；抽屉内其余情况关闭抽屉。模态框自行处理，不抢焦点。
+  if (document.addEventListener) document.addEventListener('keydown', function (e) {
+    if (!e || e.key !== 'Escape') return
+    if (mem.querySelector('.mem-modal')) return
+    var dw = $('memDrawer')
+    if (!dw || dw.hidden) return
+    if (S.drawerPage === 'switch') backToManage()
+    else closeDrawer()
+  })
   $('memLoc').addEventListener('click', function () {
     toast(S.source === 'local' ? '内置本地核心：每空间独立 SQLite，路径由可信绑定解析，不在此暴露绝对路径。' : '只读投影未返回数据目录路径；来源为 events-projection 的脱敏摘要，不代表已启用自主记忆核心。')
   })
@@ -1924,7 +2019,7 @@
           count: S.nodes.length, memEnabled: S.memEnabled, spaceId: S.spaceId, spaces: S.spaces.length,
           capabilities: S.capabilities, messagePreview: messagePreviewEnabled(),
           sessionContext: S.sessionContext, bindingFacts: S.bindingFacts, bindingRevision: S.bindingRevision,
-          viewMode: S.viewMode, reqEpoch: S.reqEpoch,
+          viewMode: S.viewMode, drawerPage: S.drawerPage, reqEpoch: S.reqEpoch,
           msgPreview: S.msgPreview, selectedMessage: S.selectedMessage,
           distill: {
             loadState: S.distill.loadState, error: S.distill.error,
@@ -1939,6 +2034,9 @@
       select: select,
       setView: setView,
       setViewMode: setViewMode,
+      openPluginSwitch: openPluginSwitch,
+      backToManage: backToManage,
+      closeDrawer: closeDrawer,
       chooseSource: chooseSource,
       reload: load,
       openSaveForm: openSaveForm,

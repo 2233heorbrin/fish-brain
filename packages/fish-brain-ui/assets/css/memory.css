@@ -209,6 +209,10 @@
 .dw-check.is-on .cb::after{content:"";position:absolute;left:4px;top:1px;width:4px;height:8px;border:solid #151515;border-width:0 2px 2px 0;transform:rotate(45deg)}
 .dw-note{font-size:11.5px;color:var(--m-muted-2);line-height:1.7;margin-top:9px;padding:8px 10px;border-left:2px solid var(--m-line-2);background:var(--m-detail)}
 .dw-disabled{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--m-muted-2);border:1px dashed var(--m-line-2);border-radius:5px;padding:5px 9px;margin:0 6px 6px 0;cursor:not-allowed}
+/* 全局插件查看页：同抽屉内进入/返回，只读查看，不新增模态或持久配置 */
+.mem-provider-sec h4{color:var(--m-warn)}
+.mem-provider-sec .dw-plugin .st{color:var(--m-accent)}
+.dw-back{font-size:12px;margin-right:6px}
 
 /* 轻提示 */
 .mem-toast{
