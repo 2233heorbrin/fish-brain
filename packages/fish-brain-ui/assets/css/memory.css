@@ -213,11 +213,14 @@
 .mem-provider-sec h4{color:var(--m-warn)}
 .mem-provider-sec .dw-plugin .st{color:var(--m-accent)}
 .dw-back{margin-right:4px}
-/* 清楚可辨的操作按钮（避免与静态文字混淆） */
-.d-btn-solid{background:rgba(125,182,164,.14);border-color:rgba(125,182,164,.55);color:#cfe8df}
-.d-btn-solid:hover:not(:disabled){background:rgba(125,182,164,.22);border-color:var(--m-accent);color:var(--m-accent)}
-.d-btn-off{background:#262626;border-color:#3a3a3a;color:#8a8a8a;opacity:1}
-.d-btn-off:disabled{opacity:1}
+/* 清楚可辨的操作按钮（避免与静态文字混淆）。
+   根因：本文件 .mem button 重置（特异性 0,1,1）会盖过裸类 .d-btn*（0,1,0），
+   同时把 .d-btn 的 border 简写清零，导致按钮退化为无边框透明裸文字。
+   修法：提升选择器到 .mem .d-btn*（0,2,0）并写全 border/padding，不依赖被覆盖的 .d-btn。 */
+.mem .d-btn-solid{background:rgba(125,182,164,.14);border:1px solid rgba(125,182,164,.55);padding:0 12px;color:#cfe8df}
+.mem .d-btn-solid:hover:not(:disabled){background:rgba(125,182,164,.22);border-color:var(--m-accent);color:var(--m-accent)}
+.mem .d-btn-off{background:#262626;border:1px solid #3a3a3a;padding:0 12px;color:#8a8a8a;opacity:1}
+.mem .d-btn-off:disabled{opacity:1}
 /* 全局设置徽章 */
 .dw-global-badge{font-size:11px;color:var(--m-accent);border:1px solid rgba(125,182,164,.4);
   background:rgba(125,182,164,.1);border-radius:12px;padding:3px 10px;margin-left:2px;white-space:nowrap}
