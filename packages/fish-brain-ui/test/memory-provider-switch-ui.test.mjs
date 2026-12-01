@@ -112,12 +112,14 @@ test('[全局入口1] 管理抽屉展示全局设置与更换入口，当前实�
   const t = allText(dw)
   assert.match(t, /记忆插件 · 全局设置/)
   assert.match(t, /适用于所有现有空间和以后新建空间/)
-  assert.match(t, /当前：内置本地记忆（builtin-sqlite）/)
+  assert.match(t, /当前：内置本地记忆/)
   assert.match(t, /当前使用/)
+  // 管理页不暴露 backendId 等开发标识
+  assert.doesNotMatch(t, /builtin-sqlite/)
   assert.equal(writes(ui).length, 0)
 })
 
-test('[全局入口2] 更换在同一抽屉内进入，不新建模态；展示真实契约/存储/写入与三步提示', async () => {
+test('[全局入口2] 更换在同一抽屉内进入，不新建模态；清楚按钮+三步状态+当前插件本地事实', async () => {
   const ui = loadMemory()
   await ui.probe.chooseSource('local', 'sp-1', '项目甲')
   await delay(60)
@@ -129,12 +131,26 @@ test('[全局入口2] 更换在同一抽屉内进入，不新建模态；展示�
   assert.equal(ui.collect(ui.byId.get('mem'), 'DIV').filter((n) => n.classes.has('mem-modal')).length, 0)
   const t = allText(dw)
   assert.match(t, /更换记忆插件/)
-  assert.match(t, /全局设置 · 更换影响所有现有空间和以后新建空间/)
-  assert.match(t, /选择插件 → 处理记忆 → 确认更换/)
-  assert.match(t, /契约 \| built-in-local-memory/)
-  assert.match(t, /存储 \| memory-core-v1/)
-  assert.match(t, /写入 \| 开启/)
-  assert.match(t, /事务回调 \| sync/)
+  assert.match(t, /全局设置/)
+  assert.match(t, /更换适用于所有现有空间和以后新建的空间/)
+  // 三步状态、当前插件本地事实与可写为产品文案
+  assert.match(t, /选择插件/)
+  assert.match(t, /处理记忆/)
+  assert.match(t, /确认更换/)
+  assert.match(t, /内置本地记忆/)
+  assert.match(t, /本地存储 · 每空间独立 SQLite/)
+  assert.match(t, /写入开启/)
+  // 步骤条与当前卡片用清楚组件，按钮非无边框文字链接
+  assert.ok(ui.collect(dw, 'DIV').some((n) => n.classes.has('dw-steps')))
+  assert.ok(ui.collect(dw, 'DIV').some((n) => n.classes.has('dw-cur-card')))
+  assert.ok(ui.collect(dw, 'BUTTON').filter((b) => b.classes.has('d-btn-solid')).length >= 2)
+  // 开发材料不出现在页面文案（留在报告）
+  assert.doesNotMatch(t, /契约/)
+  assert.doesNotMatch(t, /built-in-local-memory/)
+  assert.doesNotMatch(t, /memory-core-v1/)
+  assert.doesNotMatch(t, /事务回调|sync/)
+  assert.doesNotMatch(t, /builtin-sqlite/)
+  assert.doesNotMatch(t, /注册表|测试替身|HTTP\/MCP|PowerContext/)
   assert.equal(writes(ui).length, 0)
 })
 
@@ -146,8 +162,7 @@ test('[全局入口3] 无其他插件：候选不进正式列表，下一步禁�
   findButton(ui.byId.get('memDrawer'), '更换记忆插件', ui.collect).dispatch('click')
   const dw = ui.byId.get('memDrawer')
   const t = allText(dw)
-  assert.match(t, /暂无其他可用记忆插件/)
-  assert.match(t, /HTTP\/MCP、PowerContext 等均为参考或未接入，不在正式可选列表中/)
+  assert.match(t, /暂无其他可用记忆插件，当前无法继续更换/)
   const next = findButton(dw, '下一步', ui.collect)
   assert.ok(next)
   assert.equal(next.disabled, true)
@@ -186,12 +201,12 @@ test('[全局入口5] 未启用/缺字段时如实显示未获取，不臆造已
   ui.byId.get('memManage').dispatch('click')
   findButton(ui.byId.get('memDrawer'), '更换记忆插件', ui.collect).dispatch('click')
   const t = allText(ui.byId.get('memDrawer'))
-  assert.match(t, /未能从真实 capabilities 读取已登记实现；不臆造“已兼容”/)
+  assert.match(t, /未启用/)
   assert.match(t, /未获取已登记实现/)
   assert.equal(writes(ui).length, 0)
 })
 
-test('[全局入口6] 查看模式仍可进入更换页但零写入；显示名称只映射 builtin-sqlite', async () => {
+test('[全局入口6] 查看模式仍可进入更换页但零写入；当前插件只显示真实名称', async () => {
   const ui = loadMemory()
   await ui.probe.chooseSource('local', 'sp-1', '项目甲')
   await delay(60)
@@ -199,6 +214,6 @@ test('[全局入口6] 查看模式仍可进入更换页但零写入；显示名�
   ui.byId.get('memManage').dispatch('click')
   findButton(ui.byId.get('memDrawer'), '更换记忆插件', ui.collect).dispatch('click')
   assert.equal(ui.probe.state.drawerPage, 'switch')
-  assert.match(allText(ui.byId.get('memDrawer')), /当前：内置本地记忆（builtin-sqlite）/)
+  assert.match(allText(ui.byId.get('memDrawer')), /内置本地记忆/)
   assert.equal(writes(ui).length, 0)
 })

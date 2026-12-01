@@ -1610,48 +1610,63 @@
     var dw = $('memDrawer')
     clear(dw)
     var head = el('div', 'dw-head')
-    var back = el('button', 'd-btn dw-back', '← 记忆管理')
+    var back = el('button', 'd-btn d-btn-solid dw-back', '← 记忆管理')
     back.type = 'button'
     back.addEventListener('click', backToManage)
     head.appendChild(back)
     head.appendChild(el('h2', '', '更换记忆插件'))
+    head.appendChild(el('span', 'dw-global-badge', '◎ 全局设置'))
     var close = el('button', 'dw-close', '×')
     close.type = 'button'
     close.addEventListener('click', closeDrawer)
     head.appendChild(close)
     dw.appendChild(head)
 
-    dw.appendChild(el('div', 'dw-note', '全局设置 · 更换影响所有现有空间和以后新建空间；各空间记忆数据、身份与召回范围仍保持隔离。'))
-    dw.appendChild(el('div', 'dw-note', '步骤：选择插件 → 处理记忆 → 确认更换。本页仅提供第一步的查看；后续步骤尚未实现，不提供可提交表单。'))
+    dw.appendChild(el('div', 'dw-note', '更换适用于所有现有空间和以后新建的空间；各空间记忆数据、身份与召回范围仍保持隔离。'))
+
+    var steps = el('div', 'dw-steps')
+    var st1 = el('span', 'dw-step on')
+    st1.appendChild(el('span', 'n', '1'))
+    st1.appendChild(el('span', '', '选择插件'))
+    steps.appendChild(st1)
+    steps.appendChild(el('span', 'dw-step-line'))
+    var st2 = el('span', 'dw-step')
+    st2.appendChild(el('span', 'n', '2'))
+    st2.appendChild(el('span', '', '处理记忆'))
+    steps.appendChild(st2)
+    steps.appendChild(el('span', 'dw-step-line'))
+    var st3 = el('span', 'dw-step')
+    st3.appendChild(el('span', 'n', '3'))
+    st3.appendChild(el('span', '', '确认更换'))
+    steps.appendChild(st3)
+    dw.appendChild(steps)
 
     var cap = S.capabilities || {}
-    var prov = cap.provider || {}
-    var backend = cap.backend || prov.backendId || ''
     var sCur = el('div', 'dw-sec mem-provider-sec')
-    sCur.appendChild(el('h4', '', '当前插件（全局）'))
-    sCur.appendChild(plugin('当前：' + providerDisplayName() + (backend ? '（' + backend + '）' : ''), !!cap.enabled, cap.enabled ? '当前使用' : '未启用 / 能力未获取'))
-    if (cap.enabled && backend) {
-      sCur.appendChild(dwkv('契约', cap.contract || '—'))
-      sCur.appendChild(dwkv('存储', cap.schema || '—'))
-      sCur.appendChild(dwkv('写入', cap.write ? '开启' : '关闭'))
-      if (prov.callbackMode) sCur.appendChild(dwkv('事务回调', prov.callbackMode))
-    } else {
-      sCur.appendChild(el('div', 'dw-note', '未能从真实 capabilities 读取已登记实现；不臆造“已兼容”。请检查能力接口后重试。'))
-    }
-    sCur.appendChild(el('div', 'dw-note', '显示名称由真实 backendId 映射；本页不新建配置或注册表，不把测试替身、HTTP/MCP 示例或 PowerContext 参考当作已接入插件。'))
+    sCur.appendChild(el('h4', '', '当前使用'))
+    var card = el('div', 'dw-cur-card')
+    var curTop = el('div', 'dw-cur-top')
+    curTop.appendChild(el('span', 'radio'))
+    curTop.appendChild(el('span', 'dw-cur-name', providerDisplayName()))
+    curTop.appendChild(el('span', 'dw-cur-state', cap.enabled ? '当前使用' : '未启用'))
+    card.appendChild(curTop)
+    var meta = '本地存储 · 每空间独立 SQLite，来源 / 当前版本 / 历史同事务'
+    if (typeof cap.write === 'boolean') meta += '；写入' + (cap.write ? '开启' : '关闭')
+    card.appendChild(el('div', 'dw-cur-meta', meta))
+    sCur.appendChild(card)
     dw.appendChild(sCur)
 
     var sNone = el('div', 'dw-sec mem-provider-sec')
     sNone.appendChild(el('h4', '', '其他可用插件'))
-    sNone.appendChild(el('div', 'dw-note', '暂无其他可用记忆插件：当前仅登记内置本地记忆（builtin-sqlite）。HTTP/MCP、PowerContext 等均为参考或未接入，不在正式可选列表中。'))
+    sNone.appendChild(el('div', 'dw-note', '暂无其他可用记忆插件，当前无法继续更换。'))
     dw.appendChild(sNone)
 
     var acts = el('div', 'd-actions')
-    var cancel = el('button', 'd-btn', '返回')
+    var cancel = el('button', 'd-btn d-btn-solid', '返回')
     cancel.type = 'button'
     cancel.addEventListener('click', backToManage)
     acts.appendChild(cancel)
-    var next = el('button', 'd-btn', '下一步')
+    var next = el('button', 'd-btn d-btn-off', '下一步')
     next.type = 'button'
     next.disabled = true
     acts.appendChild(next)
@@ -1813,10 +1828,8 @@
     s2.appendChild(el('h4', '', '记忆插件 · 全局设置'))
     s2.appendChild(el('div', 'dw-note', '全局统一使用一个记忆插件，适用于所有现有空间和以后新建空间；各空间记忆数据仍独立管理。'))
     s2.appendChild(plugin('只读记忆投影（events-projection）', S.source === 'readonly', S.source === 'readonly' ? '只读来源' : '历史来源'))
-    var s2cap = S.capabilities || {}
-    var s2backend = s2cap.backend || (s2cap.provider && s2cap.provider.backendId) || ''
-    s2.appendChild(plugin('当前：' + providerDisplayName() + (s2backend ? '（' + s2backend + '）' : ''), S.memEnabled, S.memEnabled ? '当前使用' : '未接入 / 未绑定'))
-    var chg = el('button', 'd-btn', '更换记忆插件')
+    s2.appendChild(plugin('当前：' + providerDisplayName(), S.memEnabled, S.memEnabled ? '当前使用' : '未接入 / 未绑定'))
+    var chg = el('button', 'd-btn d-btn-solid', '更换记忆插件')
     chg.type = 'button'
     chg.addEventListener('click', openPluginSwitch)
     s2.appendChild(chg)
